@@ -7,10 +7,10 @@ use std::sync::{Arc, mpsc};
 use cef::rc::Rc as _;
 use cef::{
     App, BrowserProcessHandler, BrowserSettings, BrowserView, CefString, CommandLine, DockingMode,
-    ImplApp, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler, ImplBrowserView,
-    ImplCommandLine, ImplOverlayController, ImplPanel, ImplPanelDelegate, ImplViewDelegate,
-    ImplWindow, ImplWindowDelegate, Rect, Settings, ThreadId, View, Window, WindowDelegate,
-    WrapApp, WrapBrowserProcessHandler, WrapWindowDelegate, args::Args, browser_view_create,
+    ImplApp, ImplBrowser, ImplBrowserProcessHandler, ImplBrowserView, ImplCommandLine, ImplFrame,
+    ImplOverlayController, ImplPanel, ImplPanelDelegate, ImplViewDelegate, ImplWindow,
+    ImplWindowDelegate, Rect, Settings, ThreadId, View, Window, WindowDelegate, WrapApp,
+    WrapBrowserProcessHandler, WrapWindowDelegate, args::Args, browser_view_create,
     execute_process, initialize, panel_create, post_task, quit_message_loop, run_message_loop,
     shutdown, window_create_top_level, wrap_app, wrap_browser_process_handler,
     wrap_window_delegate,
