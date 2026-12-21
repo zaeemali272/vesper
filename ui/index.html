@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Browser</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body data-layout="vertical" data-role="sidebar">
+    <div id="app" class="app">
+      <!-- Vertical / Compact Rail Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Sidebar">
+        <div class="sidebar-top">
+          <button id="sidebar-collapse-btn" class="icon-btn" title="Toggle Compact Sidebar (Ctrl+B)" aria-label="Toggle Compact Sidebar">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
+          </button>
+          <div class="nav-controls label">
+            <button id="nav-back" class="icon-btn" title="Back (Alt+Left)" aria-label="Back">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <button id="nav-forward" class="icon-btn" title="Forward (Alt+Right)" aria-label="Forward">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+            <button id="nav-reload" class="icon-btn" title="Reload (Ctrl+R)" aria-label="Reload">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+            </button>
+            <button id="pip-btn" class="icon-btn" title="Mini Player (PiP)" aria-label="Mini Player">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="12" y="11" width="7" height="6" rx="1"/></svg>
+            </button>
+            <button id="fs-btn" class="icon-btn" title="Fullscreen (F11)" aria-label="Fullscreen">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <form id="sidebar-url-form" class="url-form label">
+          <svg class="input-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <input
+            id="sidebar-url-input"
+            class="url-input"
+            type="text"
+            placeholder="Search or enter site (Ctrl+L)"
+            autocomplete="off"
+          />
+          <button id="bookmark-btn" type="button" class="icon-btn small" title="Bookmark page" aria-label="Bookmark page">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+          </button>
+        </form>
+
+        <form id="find-bar" class="url-form find-bar hidden label">
+          <input id="find-input" class="url-input" type="text" placeholder="Find in page…" autocomplete="off" />
+          <button id="find-prev" type="button" class="icon-btn small" title="Previous">↑</button>
+          <button id="find-next" type="button" class="icon-btn small" title="Next">↓</button>
+          <button id="find-close" type="button" class="icon-btn small" title="Close">✕</button>
+        </form>
+
+        <div class="section-row">
+          <span class="section-header label">Pinned</span>
+          <button id="pin-current-btn" class="icon-btn small label" title="Pin current site" aria-label="Pin current site">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+        <div id="essentials-grid" class="essentials-grid"></div>
+
+        <div class="section-row">
+          <span class="section-header label">Spaces</span>
+          <button id="new-space-btn" class="icon-btn small label" title="New Space" aria-label="New Space">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+        <div id="workspace-list" class="workspace-list" role="tablist" aria-label="Spaces"></div>
+
+        <div class="section-row">
+          <span class="section-header label">Tabs</span>
+          <button id="new-tab-btn" class="icon-btn small" title="New Tab (Ctrl+T)" aria-label="New Tab">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+        <ul id="tab-list" class="tab-list"></ul>
+
+        <!-- Collapsible Settings / History / Bookmarks / Downloads Drawer -->
+        <section id="drawer" class="drawer hidden label" aria-label="Browser Drawer">
+          <div class="drawer-tabs">
+            <button id="drawer-tab-settings" class="drawer-tab active">Settings</button>
+            <button id="drawer-tab-bookmarks" class="drawer-tab">Saved</button>
+            <button id="drawer-tab-history" class="drawer-tab">History</button>
+            <button id="drawer-tab-downloads" class="drawer-tab">Files</button>
+            <button id="drawer-close" class="icon-btn small" title="Close" aria-label="Close">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+
+          <div id="panel-settings" class="drawer-body">
+            <div class="toggle-row">
+              <span>Layout</span>
+            </div>
+            <div class="layout-pills" role="group" aria-label="Layout">
+              <button class="layout-chip" data-set-layout="vertical">Vert</button>
+              <button class="layout-chip" data-set-layout="horizontal">Horiz</button>
+              <button class="layout-chip" data-set-layout="hybrid">Vert+Top</button>
+              <button class="layout-chip" data-set-layout="collapsed">Collapsed</button>
+            </div>
+            <label class="toggle-row">
+              <span>Auto-Hide</span>
+              <select id="opt-autohide" class="select-input">
+                <option value="none">Off</option>
+                <option value="sidebar">Sidebar</option>
+                <option value="topbar">Top Bar</option>
+                <option value="all">All</option>
+              </select>
+            </label>
+            <div class="toggle-row">
+              <span>Zoom</span>
+              <div class="zoom-row">
+                <button id="zoom-out" type="button" class="layout-chip">-</button>
+                <button id="zoom-reset" type="button" class="layout-chip">100%</button>
+                <button id="zoom-in" type="button" class="layout-chip">+</button>
+              </div>
+            </div>
+            <label class="toggle-row">
+              <span>Block Ads &amp; Trackers</span>
+              <input id="opt-adblock" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span>Force HTTPS</span>
+              <input id="opt-https" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span>Clean Tracking Links</span>
+              <input id="opt-strip" type="checkbox" checked />
+            </label>
+            <button id="btn-clear-data" class="action-btn danger">Clear Cache &amp; Cookies</button>
+            <button id="btn-update-filters" class="action-btn">Update Ad Blocker</button>
+            <div id="settings-status" class="status-msg"></div>
+          </div>
+
+          <div id="panel-bookmarks" class="drawer-body hidden">
+            <ul id="bookmarks-list" class="history-list"></ul>
+          </div>
+
+          <div id="panel-history" class="drawer-body hidden">
+            <ul id="history-list" class="history-list"></ul>
+          </div>
+
+          <div id="panel-downloads" class="drawer-body hidden">
+            <ul id="downloads-list" class="history-list"></ul>
+          </div>
+        </section>
+
+        <div class="sidebar-footer">
+          <div class="footer-tools">
+            <div class="shield-badge" title="Blocked ads and trackers">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span class="label"><strong id="blocked-count">0</strong> blocked</span>
+            </div>
+            <div class="tool-icons label">
+              <button id="open-bookmarks-btn" class="icon-btn" title="Saved Bookmarks" aria-label="Bookmarks">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+              </button>
+              <button id="open-downloads-btn" class="icon-btn" title="Downloads" aria-label="Downloads">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              </button>
+              <button id="open-history-btn" class="icon-btn" title="History" aria-label="History">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              </button>
+              <button id="open-settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Top Bar (used in Top Bar, Split, and Float modes) -->
+      <header id="topbar" class="topbar" aria-label="Top Bar">
+        <div class="topbar-left">
+          <button id="top-sidebar-toggle" class="icon-btn" title="Switch Sidebar" aria-label="Switch Sidebar">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
+          </button>
+          <button id="top-back" class="icon-btn" title="Back" aria-label="Back">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <button id="top-forward" class="icon-btn" title="Forward" aria-label="Forward">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
+          <button id="top-reload" class="icon-btn" title="Reload" aria-label="Reload">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+          <div id="topbar-workspaces" class="topbar-workspaces horiz-only"></div>
+        </div>
+
+        <div id="topbar-tabs" class="topbar-tabs horiz-only"></div>
+
+        <form id="topbar-url-form" class="url-form topbar-url-form">
+          <svg class="input-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <input
+            id="topbar-url-input"
+            class="url-input topbar-url-input"
+            type="text"
+            placeholder="Search or enter site"
+            autocomplete="off"
+          />
+        </form>
+
+        <div class="topbar-right">
+          <button id="topbar-new-tab" class="icon-btn" title="New Tab (Ctrl+T)" aria-label="New Tab">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+          <button id="topbar-pip" class="icon-btn" title="Mini Player" aria-label="Mini Player">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="12" y="11" width="7" height="6" rx="1"/></svg>
+          </button>
+          <button id="topbar-fs" class="icon-btn" title="Fullscreen" aria-label="Fullscreen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          </button>
+        </div>
+      </header>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

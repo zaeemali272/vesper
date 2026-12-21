@@ -1,0 +1,17 @@
+[package]
+name = "vesper"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform privacy-first browser combining Zen-style UI with Brave-speed adblocking"
+license = "MIT"
+
+[dependencies]
+adblock = "0.13"
+cef = { version = "158.1.0", optional = true }
+directories = "6.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+url = "2.5"
+
+[features]
+cef = ["dep:cef"]
