@@ -150,6 +150,8 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             workspace_id,
             url,
         } => {
+            super::layout::set_popup_visible(shell, "", false);
+            shell.popup_kind.clear();
             shell.reveal = false;
             activate(shell, tab_id, workspace_id, url, true);
         }

@@ -1655,8 +1655,15 @@ function attachSuggestions(prefix) {
     syncPopup();
   };
   input.addEventListener("input", render);
-  input.addEventListener("focus", render);
-  input.addEventListener("blur", () => setTimeout(close, 120));
+  if (floating) {
+    // The popup overlay can briefly take focus; closing on blur caused
+    // a flicker loop. Close on outside click / Esc / Enter instead.
+    document.addEventListener("mousedown", (e) => {
+      if (!form.contains(e.target)) close();
+    });
+  } else {
+    input.addEventListener("blur", () => setTimeout(close, 150));
+  }
   input.addEventListener("keydown", (e) => {
     if (!items.length) return;
     if (e.key === "ArrowDown") { e.preventDefault(); move(1); }

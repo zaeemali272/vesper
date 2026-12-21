@@ -175,6 +175,8 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
     // sidebar/topbar edge (layout changes, window resizes).
     let drawer_v: View = (&shell.drawer_view).into();
     drawer_v.set_background_color(bg);
+    let popup_v: View = (&shell.popup_view).into();
+    popup_v.set_background_color(bg);
     if shell.drawer_open {
         position_drawer(shell);
     }
@@ -221,7 +223,7 @@ pub(crate) fn position_popup(shell: &Shell) {
     let (top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
     let (x, width, height) = if shell.popup_kind == "menu" {
-        ((win.width - 248).max(8), 238, 510)
+        ((win.width - 248).max(8), 238, 482)
     } else {
         let x = side_w + 108;
         (x, (win.width - x - 60).clamp(280, 980), 372)
@@ -240,6 +242,11 @@ pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
         position_popup(shell);
         if let Some(overlay) = &shell.popup_overlay {
             overlay.set_visible(1);
+        }
+        if kind == "suggest" {
+            // Never steal focus from the address bar being typed in.
+            let top_v: View = (&shell.topbar_view).into();
+            top_v.request_focus();
         }
         if let Some(frame) = shell.popup_view.browser().and_then(|b| b.main_frame()) {
             frame.load_url(Some(&CefString::from(
