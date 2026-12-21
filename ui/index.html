@@ -25,12 +25,7 @@
             <button id="nav-reload" class="icon-btn" title="Reload (Ctrl+R)" aria-label="Reload">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v5h-5"/></svg>
             </button>
-            <button id="pip-btn" class="icon-btn" title="Mini player" aria-label="Mini player">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12.5" y="11.5" width="6" height="5" rx="1"/></svg>
-            </button>
-            <button id="fs-btn" class="icon-btn" title="Fullscreen (F11)" aria-label="Fullscreen">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
-            </button>
+            <button id="menu-btn" class="icon-btn" title="Menu" aria-label="Menu" aria-haspopup="menu"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.6" fill="currentColor" stroke="none"/></svg></button>
           </div>
         </div>
 
@@ -148,21 +143,10 @@
 
         <div class="topbar-right">
           <span id="topbar-core-status" class="core-status hidden" role="status">Core offline</span>
-          <button id="topbar-shield-btn" class="icon-btn" title="Adblock" aria-label="Open adblock panel">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7.5-3.7 7.5-9.5V5.2L12 2.8 4.5 5.2v6.3C4.5 17.3 12 21 12 21z"/></svg>
-          </button>
           <button id="topbar-new-tab" class="icon-btn" title="New tab (Ctrl+T)" aria-label="New tab">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
           </button>
-          <button id="topbar-settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5h.1a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
-          </button>
-          <button id="topbar-pip" class="icon-btn wide-only" title="Mini player" aria-label="Mini player">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12.5" y="11.5" width="6" height="5" rx="1"/></svg>
-          </button>
-          <button id="topbar-fs" class="icon-btn wide-only" title="Fullscreen (F11)" aria-label="Fullscreen">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
-          </button>
+          <button id="topbar-menu-btn" class="icon-btn" title="Menu" aria-label="Menu" aria-haspopup="menu"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.6" fill="currentColor" stroke="none"/></svg></button>
         </div>
       </header>
 
@@ -453,6 +437,7 @@
         </div>
       </main>
 
+      <div id="browser-menu" class="browser-menu hidden" role="menu" aria-label="Browser menu"></div>
       <div id="permission-banner" class="permission-banner hidden" role="alertdialog" aria-label="Site permission request">
         <span id="permission-text"></span>
         <button id="permission-allow" type="button" class="chip-btn">Allow</button>

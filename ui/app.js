@@ -605,7 +605,7 @@ async function setLayout(mode) {
 }
 
 function newTab() {
-  createTabOptimistic("https://duckduckgo.com", "New Tab")
+  createTabOptimistic("http://127.0.0.1:7879/?role=newtab", "New Tab")
     .then(() => focusUrlInput());
 }
 
@@ -1028,10 +1028,6 @@ el("nav-reload").addEventListener("click", () => navAction(activeTabLoading() ? 
 el("top-back").addEventListener("click", () => navAction("back"));
 el("top-forward").addEventListener("click", () => navAction("forward"));
 el("top-reload").addEventListener("click", () => navAction(activeTabLoading() ? "stop" : "reload"));
-el("pip-btn").addEventListener("click", () => post("/api/window-action", { action: "pip" }));
-el("topbar-pip").addEventListener("click", () => post("/api/window-action", { action: "pip" }));
-el("fs-btn").addEventListener("click", () => post("/api/window-action", { action: "fullscreen" }));
-el("topbar-fs").addEventListener("click", () => post("/api/window-action", { action: "fullscreen" }));
 
 function toggleCollapsed() {
   setLayout(state.layout === "collapsed" ? "hybrid" : "collapsed");
@@ -1071,8 +1067,6 @@ el("topbar-bookmark-btn").addEventListener("click", toggleBookmark);
 
 el("open-settings-btn").addEventListener("click", () => toggleDrawer("settings"));
 el("shield-badge").addEventListener("click", () => toggleDrawer("adblock"));
-el("topbar-shield-btn").addEventListener("click", () => toggleDrawer("adblock"));
-el("topbar-settings-btn").addEventListener("click", () => toggleDrawer("settings"));
 el("open-bookmarks-btn").addEventListener("click", () => toggleDrawer("bookmarks"));
 el("open-downloads-btn").addEventListener("click", () => toggleDrawer("downloads"));
 el("open-history-btn").addEventListener("click", () => toggleDrawer("history"));
@@ -1711,3 +1705,67 @@ if (role === "newtab") {
   setInterval(renderShortcuts, 1500);
   renderShortcuts();
 }
+
+/* Three-dot browser menu: everything in one place. */
+const browserMenu = el("browser-menu");
+function closeBrowserMenu() {
+  if (!browserMenu || browserMenu.classList.contains("hidden")) return;
+  browserMenu.classList.add("hidden");
+  if (role === "topbar") post("/api/suggest-expand", { height: 0 });
+}
+function toggleBrowserMenu() {
+  if (!browserMenu.classList.contains("hidden")) { closeBrowserMenu(); return; }
+  const items = [
+    ["New tab", "Ctrl+T", () => newTab()],
+    ["Bookmarks", "", () => openDrawer("bookmarks")],
+    ["History", "", () => openDrawer("history")],
+    ["Downloads", "", () => openDrawer("downloads")],
+    ["Extensions", "", () => openDrawer("extensions")],
+    ["Adblock", "", () => openDrawer("adblock")],
+    null,
+    ["Find in page", "Ctrl+F", () => openFindBar()],
+    ["Zoom in", "Ctrl+=", () => post("/api/zoom", { level: 0.5 })],
+    ["Zoom out", "Ctrl+-", () => post("/api/zoom", { level: -0.5 })],
+    ["Reset zoom", "Ctrl+0", () => post("/api/zoom", { level: 0 })],
+    ["Fullscreen", "F11", () => post("/api/window-action", { action: "fullscreen" })],
+    null,
+    ["Settings", "", () => openDrawer("settings")],
+    ["All settings", "", () => el("btn-open-full-settings")?.click()],
+  ];
+  browserMenu.textContent = "";
+  for (const item of items) {
+    if (!item) {
+      const sep = document.createElement("div");
+      sep.className = "menu-sep";
+      browserMenu.appendChild(sep);
+      continue;
+    }
+    const [label, hint, action] = item;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.setAttribute("role", "menuitem");
+    const text = document.createElement("span");
+    text.textContent = label;
+    btn.appendChild(text);
+    if (hint) {
+      const hintEl = document.createElement("span");
+      hintEl.className = "menu-hint";
+      hintEl.textContent = hint;
+      btn.appendChild(hintEl);
+    }
+    btn.addEventListener("click", () => { closeBrowserMenu(); action(); });
+    browserMenu.appendChild(btn);
+  }
+  browserMenu.classList.remove("hidden");
+  if (role === "topbar") {
+    post("/api/suggest-expand", { height: browserMenu.offsetHeight + 16 });
+  }
+}
+el("menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggleBrowserMenu(); });
+el("topbar-menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggleBrowserMenu(); });
+document.addEventListener("click", (e) => {
+  if (!browserMenu.contains(e.target)) closeBrowserMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeBrowserMenu();
+});

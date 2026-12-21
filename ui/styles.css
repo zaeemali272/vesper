@@ -78,7 +78,7 @@ body[data-role="settings"] .sidebar,
 body[data-role="settings"] .topbar,
 body[data-role="settings"] .drawer { display: none !important; }
 body[data-role="settings"] .settings-page { display: block; }
-body[data-role="drawer"] { background: transparent; }
+body[data-role="drawer"] { background: var(--bg); }
 body[data-role="drawer"] .app { padding: 6px; }
 
 /* ---------- shared controls ---------- */
@@ -171,10 +171,9 @@ body[data-layout="hybrid"] .sidebar-top,
 body[data-layout="hybrid"] #sidebar-url-form { display: none !important; }
 /* One button, one place: when a top bar exists it owns shield + settings,
    so the sidebar footer drops its copies (vertical keeps them). */
-body[data-layout="hybrid"] #shield-badge,
-body[data-layout="hybrid"] #open-settings-btn,
-body[data-layout="collapsed"] #shield-badge,
-body[data-layout="collapsed"] #open-settings-btn { display: none !important; }
+/* Shield + settings live at the sidebar bottom in every layout with a
+   sidebar; the top bar carries neither (horizontal reaches them via
+   the three-dot menu). */
 
 /* Collapsed rail */
 body[data-layout="collapsed"] .sidebar {
@@ -513,7 +512,7 @@ body[data-layout="vertical"] .horiz-only { display: none !important; }
 
 /* ---------- drawer (floating overlay panel) ---------- */
 .drawer {
-  background: var(--surface);
+  background: var(--bg);
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 12px;
   display: flex;
@@ -1162,3 +1161,20 @@ body[data-role="newtab"] #drawer, body[data-role="newtab"] #settings-page { disp
 .newtab-shortcut span { font-size: 11.5px; max-width: 76px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .entry-item .tab-favicon { flex-shrink: 0; }
 .dl-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+.browser-menu {
+  position: fixed; top: 50px; right: 10px; z-index: 95; width: 230px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 5px; box-shadow: 0 16px 40px rgba(0,0,0,0.45);
+  display: flex; flex-direction: column; gap: 1px;
+}
+body[data-role="sidebar"] .browser-menu { top: 44px; right: auto; left: 10px; }
+.browser-menu.hidden { display: none; }
+.browser-menu button {
+  display: flex; justify-content: space-between; align-items: center;
+  background: none; border: 0; border-radius: 8px; padding: 8px 10px;
+  color: var(--text); font: inherit; font-size: 13px; cursor: pointer; text-align: left;
+}
+.browser-menu button:hover { background: var(--surface-hover); }
+.browser-menu .menu-hint { color: var(--muted); font-size: 11px; }
+.browser-menu .menu-sep { height: 1px; background: var(--border); margin: 5px 4px; }
