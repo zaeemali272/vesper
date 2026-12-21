@@ -1,7 +1,14 @@
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+pub const LAYOUT_MODES: &[&str] = &["vertical", "horizontal", "hybrid", "collapsed"];
+pub const AUTO_HIDE_MODES: &[&str] = &["none", "sidebar", "topbar", "all", "zen"];
+pub const SPACE_ACCENTS: &[&str] = &[
+    "#8fd0a8", "#e0b184", "#b4a7e8", "#e29bb0", "#8fc3e8", "#a8d8c8",
+];
 
 /// Isolated workspace container (maps 1:1 to a dedicated CEF `RequestContext` storage partition).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +43,21 @@ pub struct PinnedSite {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub title: String,
+    /// Unix seconds.
+    pub visited_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserState {
     pub workspaces: Vec<Workspace>,
     pub active_workspace_id: String,
@@ -47,6 +69,10 @@ pub struct BrowserState {
     pub bookmarks: Vec<Bookmark>,
     #[serde(default)]
     pub pinned: Vec<PinnedSite>,
+    #[serde(default)]
+    pub history: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub closed_tabs: Vec<ClosedTab>,
     pub next_tab_seq: usize,
 }
 
@@ -54,12 +80,35 @@ fn default_auto_hide() -> String {
     "none".into()
 }
 
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Short display title for a URL when the real page title is not known yet.
+pub fn title_for_url(url: &str) -> String {
+    let host = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.");
+    if host.is_empty() {
+        "New Tab".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
 impl Default for BrowserState {
     fn default() -> Self {
         let personal = Workspace {
             id: "ws-personal".into(),
             name: "Personal".into(),
-            accent: "#7aa2f7".into(),
+            accent: SPACE_ACCENTS[0].into(),
             compact_sidebar: false,
             tabs: vec![Tab {
                 id: "tab-1".into(),
@@ -78,26 +127,108 @@ impl Default for BrowserState {
             auto_hide: "none".into(),
             bookmarks: vec![],
             pinned: vec![],
+            history: vec![],
+            closed_tabs: vec![],
             next_tab_seq: 2,
         }
     }
 }
 
 impl BrowserState {
+    /// Load the session, falling back to the `.bak` copy if the main file is
+    /// corrupt, and to a fresh default only when both are unusable.
     pub fn load(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        let read = |p: &Path| {
+            fs::read_to_string(p)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<BrowserState>(&raw).ok())
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut state = read(path)
+            .or_else(|| read(&path.with_extension("json.bak")))
+            .unwrap_or_default();
+        state.normalize();
+        state
     }
 
+    /// Repair invariants a hand-edited or partially-written session may break.
+    fn normalize(&mut self) {
+        if self.workspaces.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        if !LAYOUT_MODES.contains(&self.layout.as_str()) {
+            self.layout = "vertical".into();
+        }
+        if !AUTO_HIDE_MODES.contains(&self.auto_hide.as_str()) {
+            self.auto_hide = "none".into();
+        }
+        if !self
+            .workspaces
+            .iter()
+            .any(|w| w.id == self.active_workspace_id)
+        {
+            self.active_workspace_id = self.workspaces[0].id.clone();
+        }
+        let mut max_seq = self.next_tab_seq;
+        for ws in &mut self.workspaces {
+            if ws.tabs.is_empty() {
+                max_seq += 1;
+                ws.tabs.push(Tab {
+                    id: format!("tab-{max_seq}"),
+                    title: "DuckDuckGo".into(),
+                    url: "https://duckduckgo.com".into(),
+                    pinned: false,
+                    sleeping: false,
+                });
+            }
+            let active_ok = ws
+                .active_tab_id
+                .as_deref()
+                .map(|id| ws.tabs.iter().any(|t| t.id == id))
+                .unwrap_or(false);
+            if !active_ok {
+                ws.active_tab_id = ws.tabs.first().map(|t| t.id.clone());
+            }
+            for tab in &ws.tabs {
+                if let Some(n) = tab
+                    .id
+                    .strip_prefix("tab-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    max_seq = max_seq.max(n + 1);
+                }
+            }
+        }
+        self.next_tab_seq = max_seq.max(2);
+        if let Some((a, b)) = &self.split_tab_ids {
+            let exists = |id: &str| {
+                self.workspaces
+                    .iter()
+                    .any(|w| w.tabs.iter().any(|t| t.id == id))
+            };
+            if a == b || !exists(a) || !exists(b) {
+                self.split_tab_ids = None;
+            }
+        }
+    }
+
+    /// Atomic save: write a temp file, keep the previous session as `.bak`,
+    /// then rename over the target. A crash can never leave a torn session.
     pub fn save(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_err() {
+            return;
         }
+        if path.exists() {
+            let _ = fs::copy(path, path.with_extension("json.bak"));
+        }
+        let _ = fs::rename(&tmp, path);
     }
 
     pub fn active_workspace(&self) -> Option<&Workspace> {
@@ -106,118 +237,225 @@ impl BrowserState {
             .find(|w| w.id == self.active_workspace_id)
     }
 
-    pub fn active_workspace_mut(&mut self) -> Option<&mut Workspace> {
-        let id = self.active_workspace_id.clone();
-        self.workspaces.iter_mut().find(|w| w.id == id)
+    pub fn workspace_of_tab(&self, tab_id: &str) -> Option<&Workspace> {
+        self.workspaces
+            .iter()
+            .find(|w| w.tabs.iter().any(|t| t.id == tab_id))
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        let ws = self.active_workspace()?;
+        let active_id = ws.active_tab_id.as_deref()?;
+        ws.tabs.iter().find(|t| t.id == active_id)
     }
 
     pub fn active_tab_url(&self) -> Option<String> {
-        let ws = self.active_workspace()?;
-        let active_id = ws.active_tab_id.as_deref()?;
-        ws.tabs.iter().find(|t| t.id == active_id).map(|t| t.url.clone())
+        self.active_tab().map(|t| t.url.clone())
+    }
+
+    fn next_id(&mut self, prefix: &str) -> String {
+        let id = format!("{prefix}-{}", self.next_tab_seq);
+        self.next_tab_seq += 1;
+        id
     }
 
     pub fn create_tab(&mut self, url: String, title: String) -> Tab {
-        let id = format!("tab-{}", self.next_tab_seq);
-        self.next_tab_seq += 1;
+        let ws_id = self.active_workspace_id.clone();
+        self.create_tab_in(&ws_id, url, title)
+    }
+
+    pub fn create_tab_in(&mut self, workspace_id: &str, url: String, title: String) -> Tab {
+        let id = self.next_id("tab");
         let tab = Tab {
             id: id.clone(),
-            title,
+            title: if title.is_empty() {
+                title_for_url(&url)
+            } else {
+                title
+            },
             url,
             pinned: false,
             sleeping: false,
         };
-        if let Some(ws) = self.active_workspace_mut() {
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) {
             ws.tabs.push(tab.clone());
             ws.active_tab_id = Some(id);
         }
         tab
     }
 
+    /// Close a tab, remembering it for Ctrl+Shift+T. Returns the URL that
+    /// should become visible (the newly active tab), if any.
     pub fn close_tab(&mut self, tab_id: &str) -> Option<String> {
-        let fallback_seq = self.next_tab_seq;
-        let ws = self.active_workspace_mut()?;
-        ws.tabs.retain(|t| t.id != tab_id);
-        let added_fallback = ws.tabs.is_empty();
-        if added_fallback {
+        let ws_id = self.workspace_of_tab(tab_id)?.id.clone();
+        let ws = self.workspaces.iter_mut().find(|w| w.id == ws_id)?;
+        let pos = ws.tabs.iter().position(|t| t.id == tab_id)?;
+        let removed = ws.tabs.remove(pos);
+        if !removed.url.starts_with("about:") {
+            self.closed_tabs.insert(
+                0,
+                ClosedTab {
+                    url: removed.url,
+                    title: removed.title,
+                    workspace_id: ws_id.clone(),
+                },
+            );
+            self.closed_tabs.truncate(25);
+        }
+        if let Some((a, b)) = &self.split_tab_ids
+            && (a == tab_id || b == tab_id)
+        {
+            self.split_tab_ids = None;
+        }
+        let ws = self.workspaces.iter_mut().find(|w| w.id == ws_id)?;
+        if ws.tabs.is_empty() {
+            let id = self.next_id("tab");
+            let ws = self.workspaces.iter_mut().find(|w| w.id == ws_id)?;
             ws.tabs.push(Tab {
-                id: format!("tab-{fallback_seq}"),
+                id: id.clone(),
                 title: "DuckDuckGo".into(),
                 url: "https://duckduckgo.com".into(),
                 pinned: false,
                 sleeping: false,
             });
+            ws.active_tab_id = Some(id);
+        } else if ws.active_tab_id.as_deref() == Some(tab_id) {
+            // Activate the neighbour that slid into the closed tab's slot.
+            let idx = pos.min(ws.tabs.len() - 1);
+            ws.active_tab_id = Some(ws.tabs[idx].id.clone());
         }
-        if ws.active_tab_id.as_deref() == Some(tab_id) || ws.active_tab_id.is_none() {
-            ws.active_tab_id = ws.tabs.first().map(|t| t.id.clone());
+        self.active_tab_url()
+    }
+
+    /// Reopen the most recently closed tab (Ctrl+Shift+T).
+    pub fn reopen_closed_tab(&mut self) -> Option<Tab> {
+        if self.closed_tabs.is_empty() {
+            return None;
         }
-        let next_url = ws
-            .active_tab_id
-            .as_deref()
-            .and_then(|aid| ws.tabs.iter().find(|t| t.id == aid).map(|t| t.url.clone()));
-        if added_fallback {
-            self.next_tab_seq += 1;
-        }
-        next_url
+        let closed = self.closed_tabs.remove(0);
+        let ws_id = if self.workspaces.iter().any(|w| w.id == closed.workspace_id) {
+            closed.workspace_id
+        } else {
+            self.active_workspace_id.clone()
+        };
+        self.active_workspace_id = ws_id.clone();
+        Some(self.create_tab_in(&ws_id, closed.url, closed.title))
     }
 
     pub fn activate_tab(&mut self, tab_id: &str) -> Option<String> {
-        let ws = self.active_workspace_mut()?;
+        let ws_id = self.workspace_of_tab(tab_id)?.id.clone();
+        self.active_workspace_id = ws_id.clone();
+        let ws = self.workspaces.iter_mut().find(|w| w.id == ws_id)?;
         let url = ws.tabs.iter().find(|t| t.id == tab_id)?.url.clone();
         ws.active_tab_id = Some(tab_id.to_string());
         Some(url)
     }
 
+    /// Ctrl+Tab / Ctrl+Shift+Tab within the active workspace.
+    pub fn cycle_tab(&mut self, forward: bool) -> Option<Tab> {
+        let ws = self.active_workspace()?;
+        if ws.tabs.len() < 2 {
+            return self.active_tab().cloned();
+        }
+        let cur = ws
+            .tabs
+            .iter()
+            .position(|t| Some(t.id.as_str()) == ws.active_tab_id.as_deref())
+            .unwrap_or(0);
+        let len = ws.tabs.len();
+        let next = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        let tab = ws.tabs[next].clone();
+        self.activate_tab(&tab.id);
+        Some(tab)
+    }
+
+    /// Ctrl+1..9 (9 = last tab, like Chrome/Zen).
+    pub fn activate_tab_index(&mut self, index: usize) -> Option<Tab> {
+        let ws = self.active_workspace()?;
+        let idx = if index >= 8 {
+            ws.tabs.len().saturating_sub(1)
+        } else {
+            index.min(ws.tabs.len().saturating_sub(1))
+        };
+        let tab = ws.tabs.get(idx)?.clone();
+        self.activate_tab(&tab.id);
+        Some(tab)
+    }
+
     pub fn toggle_pin_tab(&mut self, tab_id: &str) {
-        if let Some(ws) = self.active_workspace_mut() {
+        for ws in &mut self.workspaces {
             if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.pinned = !tab.pinned;
+                return;
+            }
+        }
+    }
+
+    /// Sync the real URL/title a tab navigated to (link clicks, redirects)
+    /// back into state, so the tab list and session restore stay truthful.
+    pub fn update_tab_live(&mut self, tab_id: &str, url: Option<&str>, title: Option<&str>) {
+        for ws in &mut self.workspaces {
+            if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                if let Some(url) = url.filter(|u| !u.is_empty()) {
+                    tab.url = url.to_string();
+                }
+                if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+                    tab.title = title.trim().to_string();
+                }
+                return;
             }
         }
     }
 
     pub fn update_active_tab_url(&mut self, url: String) {
-        let title = url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Page")
-            .to_string();
-        let fallback_seq = self.next_tab_seq;
-        let mut created = false;
-        if let Some(ws) = self.active_workspace_mut() {
-            if let Some(active_id) = ws.active_tab_id.clone() {
-                if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == active_id) {
-                    tab.url = url;
-                    tab.title = title;
-                    return;
-                }
-            }
-            let id = format!("tab-{fallback_seq}");
-            ws.tabs.push(Tab {
-                id: id.clone(),
-                title,
-                url,
-                pinned: false,
-                sleeping: false,
-            });
-            ws.active_tab_id = Some(id);
-            created = true;
-        }
-        if created {
-            self.next_tab_seq += 1;
+        let title = title_for_url(&url);
+        if let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) {
+            self.update_tab_live(&tab_id, Some(&url), Some(&title));
+        } else {
+            self.create_tab(url, title);
         }
     }
 
+    pub fn record_history(&mut self, url: &str, title: &str) {
+        if url.is_empty()
+            || url.starts_with("about:")
+            || url.starts_with("http://127.0.0.1:")
+            || url.starts_with("http://localhost:")
+        {
+            return;
+        }
+        if let Some(first) = self.history.first_mut()
+            && first.url == url
+        {
+            if !title.is_empty() {
+                first.title = title.to_string();
+            }
+            first.visited_at = now_secs();
+            return;
+        }
+        self.history.insert(
+            0,
+            HistoryEntry {
+                url: url.to_string(),
+                title: if title.is_empty() {
+                    title_for_url(url)
+                } else {
+                    title.to_string()
+                },
+                visited_at: now_secs(),
+            },
+        );
+        self.history.truncate(300);
+    }
+
     pub fn create_space(&mut self, name: String) -> String {
-        let palette = ["#7aa2f7", "#9ece6a", "#bb9af7", "#f7768e", "#e0af68", "#7dcfff"];
-        let accent = palette[self.workspaces.len() % palette.len()].to_string();
-        let seq = self.next_tab_seq;
-        self.next_tab_seq += 1;
-        let ws_id = format!("ws-{seq}");
-        let tab_id = format!("tab-{seq}");
+        let accent = SPACE_ACCENTS[self.workspaces.len() % SPACE_ACCENTS.len()].to_string();
+        let ws_id = self.next_id("ws");
+        let tab_id = self.next_id("tab");
         let ws = Workspace {
             id: ws_id.clone(),
             name,
@@ -234,6 +472,7 @@ impl BrowserState {
         };
         self.workspaces.push(ws);
         self.active_workspace_id = ws_id.clone();
+        self.split_tab_ids = None;
         ws_id
     }
 
@@ -242,10 +481,21 @@ impl BrowserState {
             return;
         }
         self.workspaces.retain(|w| w.id != ws_id);
-        if self.active_workspace_id == ws_id {
-            if let Some(first) = self.workspaces.first() {
-                self.active_workspace_id = first.id.clone();
-            }
+        if self.active_workspace_id == ws_id
+            && let Some(first) = self.workspaces.first()
+        {
+            self.active_workspace_id = first.id.clone();
+        }
+        self.split_tab_ids = None;
+    }
+
+    pub fn rename_space(&mut self, ws_id: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            ws.name = name.chars().take(40).collect();
         }
     }
 
@@ -269,12 +519,30 @@ impl BrowserState {
         }
     }
 
-    pub fn toggle_split_view(&mut self, left_id: String, right_id: String) {
+    /// Toggle split view between the active tab and `other_id`
+    /// (or the next tab when `other_id` is empty).
+    pub fn toggle_split_view(&mut self, other_id: &str) -> Option<(String, String)> {
         if self.split_tab_ids.is_some() {
             self.split_tab_ids = None;
-        } else {
-            self.split_tab_ids = Some((left_id, right_id));
+            return None;
         }
+        let ws = self.active_workspace()?;
+        let active = ws.active_tab_id.clone()?;
+        let other = if !other_id.is_empty() && other_id != active {
+            other_id.to_string()
+        } else {
+            ws.tabs
+                .iter()
+                .find(|t| t.id != active)
+                .map(|t| t.id.clone())?
+        };
+        if self.workspace_of_tab(&other).map(|w| w.id.as_str())
+            != Some(self.active_workspace_id.as_str())
+        {
+            return None;
+        }
+        self.split_tab_ids = Some((active.clone(), other.clone()));
+        Some((active, other))
     }
 }
 
@@ -298,22 +566,84 @@ mod tests {
     fn tab_lifecycle_creates_activates_and_closes_cleanly() {
         let mut state = BrowserState::default();
         let t = state.create_tab("https://example.com".into(), "example.com".into());
-        assert_eq!(state.active_tab_url().as_deref(), Some("https://example.com"));
+        assert_eq!(
+            state.active_tab_url().as_deref(),
+            Some("https://example.com")
+        );
         let next_url = state.close_tab(&t.id);
         assert!(next_url.is_some());
     }
 
     #[test]
+    fn closed_tab_reopens_and_cycle_wraps() {
+        let mut state = BrowserState::default();
+        let a = state.create_tab("https://a.example".into(), "A".into());
+        let b = state.create_tab("https://b.example".into(), "B".into());
+        // Cycle forward from B wraps to the first tab.
+        let cycled = state.cycle_tab(true).unwrap();
+        assert_eq!(cycled.id, "tab-1");
+        state.activate_tab(&b.id);
+        state.close_tab(&b.id);
+        let reopened = state.reopen_closed_tab().unwrap();
+        assert_eq!(reopened.url, "https://b.example");
+        assert_eq!(state.active_tab_url().as_deref(), Some("https://b.example"));
+        let _ = a;
+    }
+
+    #[test]
+    fn live_sync_and_history_stay_truthful() {
+        let mut state = BrowserState::default();
+        let tab_id = state.active_tab().unwrap().id.clone();
+        state.update_tab_live(
+            &tab_id,
+            Some("https://example.com/article"),
+            Some("Real Title"),
+        );
+        assert_eq!(state.active_tab().unwrap().title, "Real Title");
+        state.record_history("https://example.com/article", "Real Title");
+        state.record_history("https://example.com/article", "Real Title");
+        assert_eq!(state.history.len(), 1);
+        state.record_history("http://127.0.0.1:7879/", "chrome");
+        assert_eq!(state.history.len(), 1);
+    }
+
+    #[test]
     fn session_persists_to_disk_and_reloads() {
         let path = std::env::temp_dir().join(format!("vesper-session-{}.json", std::process::id()));
-        let mut state = BrowserState::default();
-        state.layout = "hybrid".into();
+        let mut state = BrowserState {
+            layout: "hybrid".into(),
+            ..Default::default()
+        };
         state.create_tab("https://cafronic.com".into(), "cafronic.com".into());
+        state.record_history("https://cafronic.com", "Cafronic");
         state.save(&path);
 
         let loaded = BrowserState::load(&path);
         assert_eq!(loaded.layout, "hybrid");
-        assert_eq!(loaded.active_tab_url().as_deref(), Some("https://cafronic.com"));
+        assert_eq!(
+            loaded.active_tab_url().as_deref(),
+            Some("https://cafronic.com")
+        );
+        assert_eq!(loaded.history.len(), 1);
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.bak"));
+    }
+
+    #[test]
+    fn corrupt_session_falls_back_to_backup() {
+        let path =
+            std::env::temp_dir().join(format!("vesper-session-bak-{}.json", std::process::id()));
+        let mut state = BrowserState {
+            layout: "collapsed".into(),
+            ..Default::default()
+        };
+        state.save(&path);
+        state.layout = "hybrid".into();
+        state.save(&path); // .bak now holds the collapsed session
+        fs::write(&path, "{ not json").unwrap();
+        let loaded = BrowserState::load(&path);
+        assert_eq!(loaded.layout, "collapsed");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.bak"));
     }
 }

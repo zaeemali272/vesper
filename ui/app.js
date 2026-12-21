@@ -1,565 +1,978 @@
+"use strict";
+
+/* Vesper chrome UI. Two CEF views load this page: ?role=sidebar and
+   ?role=topbar. All user/page-derived strings are inserted with
+   textContent — never innerHTML — so a crafted page title cannot
+   execute script in the privileged chrome. */
+
 const LAYOUT_MODES = ["vertical", "horizontal", "hybrid", "collapsed"];
-const role = new URLSearchParams(window.location.search).get("role") || "sidebar";
+const roleParam = new URLSearchParams(window.location.search).get("role");
+const role = roleParam === "topbar" ? "topbar" : "sidebar";
 document.body.dataset.role = role;
 
+/* Session token injected by the core into index.html. The core replaces
+   every occurrence of the placeholder, including the variable name, so
+   recover the token from the script text if the global is missing. */
+function resolveToken() {
+  const injected = window.__VESPER_TOKEN__;
+  if (typeof injected === "string" && injected && !injected.includes("__VESPER")) {
+    return injected;
+  }
+  for (const script of document.scripts) {
+    const match = script.textContent.match(/window\.([0-9a-f]{16,})\s*=\s*"([0-9a-f]{16,})"/i);
+    if (match) return match[2];
+  }
+  return "";
+}
+const TOKEN = resolveToken();
+
 const ICONS = {
-  search: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>`,
-  code: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></svg>`,
-  mail: `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>`,
-  close: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>`,
-  personal: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 4-6 8-6s8 2 8 6"/></svg>`,
-  work: `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
-  research: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>`,
+  close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+  split: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M12 5v14"/></svg>',
+  personal: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.6"/><path d="M5 20c.8-3.4 3.6-5 7-5s6.2 1.6 7 5"/></svg>',
+  work: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7.5" width="18" height="12" rx="2"/><path d="M8.5 7.5V6a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v1.5"/></svg>',
+  research: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m15.5 8.5-1.8 5.2-5.2 1.8 1.8-5.2z"/></svg>',
+  layers: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3.5 9 4.5-9 4.5-9-4.5z"/><path d="m3.5 12.5 8.5 4.2 8.5-4.2"/><path d="m3.5 16.5 8.5 4.2 8.5-4.2"/></svg>',
 };
 
-function spaceIcon(id, accent) {
-  const svg = id === "ws-work" ? ICONS.work : id === "ws-research" ? ICONS.research : ICONS.personal;
-  return `<span class="ws-icon" style="color:${accent}">${svg}</span>`;
-}
-
-function faviconHtml(url, title) {
-  let host = "";
-  try {
-    host = new URL(url).hostname;
-  } catch {
-    host = "";
-  }
-  const fallback = title.slice(0, 1).toUpperCase();
-  if (!host || host === "127.0.0.1" || host === "localhost") {
-    return `<span class="tab-favicon">${fallback}</span>`;
-  }
-  const src = `https://icons.duckduckgo.com/ip3/${host}.ico`;
-  return `<span class="tab-favicon"><img src="${src}" alt="" onerror="this.replaceWith(document.createTextNode('${fallback}'))"/></span>`;
-}
+const el = (id) => document.getElementById(id);
+const sidebarEl = el("sidebar");
+const topbarEl = el("topbar");
+const sidebarUrlInput = el("sidebar-url-input");
+const topbarUrlInput = el("topbar-url-input");
+const drawerEl = el("drawer");
+const statusMsgEl = el("settings-status");
 
 const state = {
+  version: null,
   layout: "vertical",
-  pinned: [],
+  autoHide: "none",
   workspaces: [],
-  activeWorkspaceId: "ws-personal",
+  activeWorkspaceId: "",
+  splitTabIds: null,
   bookmarks: [],
-  downloads: [],
-  blockedTrackers: 0,
+  pinned: [],
   history: [],
   liveUrl: "",
   liveTitle: "",
+  blocked: 0,
+  downloads: [],
+  drawerOpen: false,
+  drawerPanel: "settings",
+  drawerExpandPosted: false,
+  findOpen: false,
+  editingSpaceId: null,
+  hovering: false,
+  coreOnline: null,
 };
 
-const essentialsGridEl = document.getElementById("essentials-grid");
-const workspaceListEl = document.getElementById("workspace-list");
-const topbarWorkspacesEl = document.getElementById("topbar-workspaces");
-const tabListEl = document.getElementById("tab-list");
-const topbarTabsEl = document.getElementById("topbar-tabs");
-const sidebarUrlInput = document.getElementById("sidebar-url-input");
-const topbarUrlInput = document.getElementById("topbar-url-input");
-const drawerEl = document.getElementById("drawer");
-const panelSettingsEl = document.getElementById("panel-settings");
-const panelBookmarksEl = document.getElementById("panel-bookmarks");
-const panelHistoryEl = document.getElementById("panel-history");
-const panelDownloadsEl = document.getElementById("panel-downloads");
-const bookmarksListEl = document.getElementById("bookmarks-list");
-const historyListEl = document.getElementById("history-list");
-const downloadsListEl = document.getElementById("downloads-list");
-const bookmarkBtn = document.getElementById("bookmark-btn");
-const findBarEl = document.getElementById("find-bar");
-const findInputEl = document.getElementById("find-input");
-const statusMsgEl = document.getElementById("settings-status");
-
-function activeWorkspace() {
-  return state.workspaces.find((w) => w.id === state.activeWorkspaceId) || state.workspaces[0];
+const signatures = new Map();
+function signatureChanged(key, value) {
+  const sig = JSON.stringify(value);
+  if (signatures.get(key) === sig) return false;
+  signatures.set(key, sig);
+  return true;
 }
 
+/* ---------------- API ---------------- */
+async function api(path, options = {}) {
+  const headers = { "X-Vesper-Token": TOKEN };
+  let body;
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(options.body);
+  }
+  const res = await fetch(path, { method: options.method || "GET", headers, body });
+  if (!res.ok && res.status !== 204) throw new Error(`HTTP ${res.status}`);
+  return res;
+}
+
+async function post(path, body) {
+  try {
+    await api(path, { method: "POST", body: body ?? {} });
+    setCoreOnline(true);
+  } catch {
+    setCoreOnline(false);
+  }
+}
+
+function setCoreOnline(online) {
+  if (state.coreOnline === online) return;
+  state.coreOnline = online;
+  el("core-status").classList.toggle("hidden", online);
+  el("topbar-core-status").classList.toggle("hidden", online);
+  if (online) document.body.classList.remove("loading");
+}
+
+/* ---------------- helpers ---------------- */
+const HEX_COLOR = /^#[0-9a-f]{3,8}$/i;
+function safeAccent(value, fallback = "#8fd0a8") {
+  return typeof value === "string" && HEX_COLOR.test(value.trim()) ? value.trim() : fallback;
+}
+
+function activeWorkspace() {
+  return state.workspaces.find((w) => w.id === state.activeWorkspaceId) || state.workspaces[0] || null;
+}
 function activeTab() {
   const ws = activeWorkspace();
   if (!ws) return null;
   return ws.tabs.find((t) => t.id === ws.active_tab_id) || ws.tabs[0] || null;
 }
+function hostOf(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
+function displayTitle(tab) {
+  const title = (tab.title || "").trim();
+  if (title) return title;
+  return hostOf(tab.url) || "New Tab";
+}
+
+function isPrivateOrLocalHost(host) {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h === "::1" || h.endsWith(".local") || h.endsWith(".lan") ||
+      h.endsWith(".home") || h.endsWith(".internal")) return true;
+  const parts = h.split(".").map(Number);
+  if (parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a, b] = parts;
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 169 && b === 254);
+  }
+  return false;
+}
 
 function normalizeUrl(raw) {
-  const trimmed = raw.trim();
+  const trimmed = String(raw || "").trim();
   if (!trimmed) return "https://duckduckgo.com";
-  if (trimmed.startsWith("https://")) return trimmed;
-  if (trimmed.startsWith("http://")) return trimmed.replace(/^http:\/\//, "https://");
-  if (trimmed.includes(".") && !trimmed.includes(" ")) return `https://${trimmed}`;
+  if (/\s/.test(trimmed)) {
+    return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
+  }
+  if (trimmed.startsWith("//")) return `https:${trimmed}`;
+  // host:port (localhost:5173, 127.0.0.1:7878, mybox:8080, example.com:8443)
+  const hostPort = trimmed.match(/^(\[[^\]]+\]|[^\s/:?#]+):(\d{1,5})(\/.*)?$/);
+  if (hostPort) {
+    const host = hostPort[1];
+    const scheme = isPrivateOrLocalHost(host) || !host.includes(".") ? "http" : "https";
+    return `${scheme}://${trimmed}`;
+  }
+  // Already has a scheme (https:, http:, about:blank, file:, view-source:…)
+  // — pass through; the core handles HTTPS upgrade and tracking cleanup.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return trimmed;
+  const host = trimmed.split(/[/?#]/)[0];
+  if (isPrivateOrLocalHost(host)) return `http://${trimmed}`;
+  if (host.includes(".")) return `https://${trimmed}`;
   return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
 }
 
-async function navigateCore(url) {
-  await fetch("/api/navigate", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url }),
-  });
-  await syncFromCore();
+function faviconNode(url, title) {
+  const wrap = document.createElement("span");
+  wrap.className = "tab-favicon";
+  wrap.setAttribute("aria-hidden", "true");
+  const host = hostOf(url);
+  const letter = (title || host || "?").trim().slice(0, 1).toUpperCase() || "?";
+  wrap.textContent = letter;
+  if (host && host !== "127.0.0.1" && host !== "localhost") {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.src = `https://icons.duckduckgo.com/ip3/${encodeURIComponent(host)}.ico`;
+    img.addEventListener("error", () => img.remove());
+    wrap.appendChild(img);
+  }
+  return wrap;
 }
 
-async function tabAction(action, extra = {}) {
-  await fetch("/api/tabs", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, ...extra }),
-  });
-  await syncFromCore();
+function spaceIconNode(workspace) {
+  const span = document.createElement("span");
+  span.className = "ws-icon";
+  span.style.color = safeAccent(workspace.accent);
+  const key = `${workspace.id} ${workspace.name}`.toLowerCase();
+  const icon = key.includes("work") ? ICONS.work
+    : key.includes("research") ? ICONS.research
+    : key.includes("personal") ? ICONS.personal
+    : ICONS.layers;
+  span.innerHTML = icon; // static icon markup only, no user data
+  return span;
 }
 
-async function sendNavAction(action) {
-  await fetch("/api/nav-action", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action }),
-  });
+/* Rebuild a list only when its signature changed, preserving scroll
+   position and keyboard focus across the rebuild. */
+function renderList(container, key, data, build) {
+  if (!signatureChanged(key, data)) return false;
+  const scrollTop = container.scrollTop;
+  const scrollLeft = container.scrollLeft;
+  const focused = container.contains(document.activeElement)
+    ? document.activeElement.dataset.focusKey
+    : null;
+  container.replaceChildren(...build());
+  container.scrollTop = scrollTop;
+  container.scrollLeft = scrollLeft;
+  if (focused) {
+    const next = container.querySelector(`[data-focus-key="${CSS.escape(focused)}"]`);
+    if (next) next.focus({ preventScroll: true });
+  }
+  return true;
 }
 
-async function sendWindowAction(action) {
-  await fetch("/api/window-action", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action }),
-  });
+function emptyState(text) {
+  const li = document.createElement("li");
+  li.className = "empty-state";
+  li.textContent = text;
+  return li;
 }
 
-async function setLayout(mode) {
-  state.layout = LAYOUT_MODES.includes(mode) ? mode : "vertical";
-  render();
-  await fetch("/api/layout", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode: state.layout }),
-  });
-}
-
-async function switchWorkspace(wsId) {
-  await fetch("/api/workspace", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: wsId }),
-  });
-  await syncFromCore();
-}
-
-async function submitUrl(rawValue) {
-  await navigateCore(normalizeUrl(rawValue));
-}
-
-function openDrawer(tab) {
-  if (state.layout === "collapsed") {
-    setLayout("hybrid");
-  }
-  drawerEl.classList.remove("hidden");
-  document.getElementById("drawer-tab-settings").classList.toggle("active", tab === "settings");
-  document.getElementById("drawer-tab-bookmarks").classList.toggle("active", tab === "bookmarks");
-  document.getElementById("drawer-tab-history").classList.toggle("active", tab === "history");
-  document.getElementById("drawer-tab-downloads").classList.toggle("active", tab === "downloads");
-  panelSettingsEl.classList.toggle("hidden", tab !== "settings");
-  panelBookmarksEl.classList.toggle("hidden", tab !== "bookmarks");
-  panelHistoryEl.classList.toggle("hidden", tab !== "history");
-  panelDownloadsEl.classList.toggle("hidden", tab !== "downloads");
-  syncStats();
-}
-
-function renderBookmarks() {
-  bookmarksListEl.innerHTML = "";
-  if (state.bookmarks.length === 0) {
-    const li = document.createElement("li");
-    li.className = "history-item";
-    li.textContent = "No bookmarks yet";
-    bookmarksListEl.appendChild(li);
-    return;
-  }
-  for (const bm of state.bookmarks) {
-    const li = document.createElement("li");
-    li.className = "history-item";
-    li.title = bm.url;
-    li.textContent = bm.title || bm.url.replace(/^https?:\/\//, "");
-    li.onclick = () => submitUrl(bm.url);
-    bookmarksListEl.appendChild(li);
-  }
-}
-
-function renderDownloads() {
-  downloadsListEl.innerHTML = "";
-  if (state.downloads.length === 0) {
-    const li = document.createElement("li");
-    li.className = "history-item";
-    li.textContent = "No downloads yet";
-    downloadsListEl.appendChild(li);
-    return;
-  }
-  for (const dl of state.downloads) {
-    const li = document.createElement("li");
-    li.className = "history-item";
-    li.textContent = dl.complete ? `✓ ${dl.file_name}` : `${dl.percent}% · ${dl.file_name}`;
-    downloadsListEl.appendChild(li);
-  }
-}
-
-function renderHistory() {
-  historyListEl.innerHTML = "";
-  if (state.history.length === 0) {
-    const li = document.createElement("li");
-    li.className = "history-item";
-    li.textContent = "No history yet";
-    historyListEl.appendChild(li);
-    return;
-  }
-  for (const url of state.history) {
-    const li = document.createElement("li");
-    li.className = "history-item";
-    li.title = url;
-    li.textContent = url.replace(/^https?:\/\//, "");
-    li.onclick = () => submitUrl(url);
-    historyListEl.appendChild(li);
-  }
-}
-
-function render() {
-  const ws = activeWorkspace();
-  if (ws) {
-    document.documentElement.style.setProperty("--accent", ws.accent);
-  }
-  document.body.dataset.layout = state.layout;
-  document.getElementById("blocked-count").textContent = String(state.blockedTrackers);
-
-  document.querySelectorAll("[data-set-layout]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.setLayout === state.layout);
-  });
-
-  essentialsGridEl.innerHTML = "";
-  for (const ess of state.pinned) {
-    const btn = document.createElement("button");
-    btn.className = "essential-tile";
-    btn.title = `${ess.title} (middle-click to unpin)`;
-    btn.innerHTML = `${faviconHtml(ess.url, ess.title)}<span class="label">${ess.title}</span>`;
-    btn.onclick = () => tabAction("create", { url: ess.url, title: ess.title });
-    btn.addEventListener("auxclick", async (e) => {
-      if (e.button === 1) {
-        e.preventDefault();
-        await fetch("/api/pinned", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "remove", url: ess.url }),
-        });
-        await syncFromCore();
-      }
-    });
-    essentialsGridEl.appendChild(btn);
-  }
-
-  workspaceListEl.innerHTML = "";
-  topbarWorkspacesEl.innerHTML = "";
-  for (const w of state.workspaces) {
-    const btn = document.createElement("button");
-    btn.className = `workspace-btn${ws && w.id === ws.id ? " active" : ""}`;
-    btn.title = state.workspaces.length > 1 ? `${w.name} (middle-click to remove)` : w.name;
-    btn.innerHTML = `${spaceIcon(w.id, w.accent)}<span class="label">${w.name}</span>`;
-    btn.onclick = () => switchWorkspace(w.id);
-    btn.addEventListener("auxclick", async (e) => {
-      if (e.button === 1 && state.workspaces.length > 1) {
-        e.preventDefault();
-        await fetch("/api/spaces", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "delete", id: w.id }),
-        });
-        await syncFromCore();
-      }
-    });
-    workspaceListEl.appendChild(btn);
-
-    const topBtn = document.createElement("button");
-    topBtn.className = `topbar-tab${ws && w.id === ws.id ? " active" : ""}`;
-    topBtn.innerHTML = `${spaceIcon(w.id, w.accent)}<span>${w.name}</span>`;
-    topBtn.onclick = () => switchWorkspace(w.id);
-    topbarWorkspacesEl.appendChild(topBtn);
-  }
-
-  const tabs = ws ? ws.tabs : [];
-  const current = activeTab();
-  const displayUrl = state.liveUrl || (current ? current.url : "https://duckduckgo.com");
-  if (document.activeElement !== sidebarUrlInput) sidebarUrlInput.value = displayUrl;
-  if (document.activeElement !== topbarUrlInput) topbarUrlInput.value = displayUrl;
-  if (bookmarkBtn) {
-    bookmarkBtn.classList.toggle("bookmarked", state.bookmarks.some((b) => b.url === displayUrl));
-  }
-
-  tabListEl.innerHTML = "";
-  topbarTabsEl.innerHTML = "";
-  for (const t of tabs) {
-    const isActive = current && t.id === current.id;
-    const li = document.createElement("li");
-    li.className = `tab-item${isActive ? " active" : ""}`;
-    li.title = t.url;
-    li.innerHTML = `
-      ${faviconHtml(t.url, t.title)}
-      <span class="tab-title label">${t.title}</span>
-      <button class="tab-close label" title="Close tab" aria-label="Close tab">${ICONS.close}</button>
-    `;
-    li.onclick = (e) => {
-      if (e.target.closest(".tab-close")) {
-        tabAction("close", { tab_id: t.id });
-        return;
-      }
-      tabAction("activate", { tab_id: t.id });
-    };
-    li.addEventListener("auxclick", (e) => {
-      if (e.button === 1) {
-        e.preventDefault();
-        tabAction("close", { tab_id: t.id });
-      }
-    });
-    tabListEl.appendChild(li);
-
-    const topTab = document.createElement("button");
-    topTab.className = `topbar-tab${isActive ? " active" : ""}`;
-    topTab.innerHTML = `${faviconHtml(t.url, t.title)}<span>${t.title}</span>`;
-    topTab.onclick = () => tabAction("activate", { tab_id: t.id });
-    topTab.addEventListener("auxclick", (e) => {
-      if (e.button === 1) {
-        e.preventDefault();
-        tabAction("close", { tab_id: t.id });
-      }
-    });
-    topbarTabsEl.appendChild(topTab);
-  }
-}
-
-document.getElementById("sidebar-url-form").onsubmit = (e) => {
-  e.preventDefault();
-  submitUrl(sidebarUrlInput.value);
-};
-
-document.getElementById("topbar-url-form").onsubmit = (e) => {
-  e.preventDefault();
-  submitUrl(topbarUrlInput.value);
-};
-
-document.getElementById("nav-back").onclick = () => sendNavAction("back");
-document.getElementById("nav-forward").onclick = () => sendNavAction("forward");
-document.getElementById("nav-reload").onclick = () => sendNavAction("reload");
-document.getElementById("top-back").onclick = () => sendNavAction("back");
-document.getElementById("top-forward").onclick = () => sendNavAction("forward");
-document.getElementById("top-reload").onclick = () => sendNavAction("reload");
-document.getElementById("pip-btn").onclick = () => sendWindowAction("pip");
-document.getElementById("topbar-pip").onclick = () => sendWindowAction("pip");
-document.getElementById("fs-btn").onclick = () => sendWindowAction("fullscreen");
-document.getElementById("topbar-fs").onclick = () => sendWindowAction("fullscreen");
-
-document.getElementById("sidebar-collapse-btn").onclick = () =>
-  setLayout(state.layout === "hybrid" ? "collapsed" : state.layout === "collapsed" ? "hybrid" : "vertical");
-document.getElementById("top-sidebar-toggle").onclick = () =>
-  setLayout(state.layout === "horizontal" ? "collapsed" : state.layout === "collapsed" ? "hybrid" : state.layout === "hybrid" ? "horizontal" : "vertical");
-
-document.getElementById("opt-autohide").onchange = async (e) => {
-  await fetch("/api/autohide", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode: e.target.value }),
-  });
-  statusMsgEl.textContent = "Auto-hide updated.";
-};
-
-async function sendHoverReveal(panel, open) {
-  const hide = document.body.dataset.autohide || "none";
-  if (hide === "none") return;
+/* ---------------- actions ---------------- */
+async function syncState() {
   try {
-    await fetch("/api/hover-reveal", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ panel, open }),
-    });
+    const since = state.version === null ? "" : `?since=${state.version}`;
+    const res = await api(`/api/state${since}`);
+    setCoreOnline(true);
+    if (res.status === 204) return;
+    const data = await res.json();
+    state.version = data.version;
+    applyTheme(data.theme);
+    const s = data.state || {};
+    state.workspaces = s.workspaces || [];
+    state.activeWorkspaceId = s.active_workspace_id || "";
+    state.splitTabIds = s.split_tab_ids || null;
+    state.bookmarks = s.bookmarks || [];
+    state.pinned = s.pinned || [];
+    state.history = s.history || [];
+    state.layout = LAYOUT_MODES.includes(s.layout) ? s.layout : "vertical";
+    state.autoHide = s.auto_hide || "none";
+    document.body.classList.remove("loading");
+    renderChrome();
   } catch {
-    // ignore
+    setCoreOnline(false);
   }
 }
-
-const sidebarEl = document.getElementById("sidebar");
-const topbarEl = document.getElementById("topbar");
-sidebarEl.addEventListener("mouseenter", () => sendHoverReveal("sidebar", true));
-sidebarEl.addEventListener("mouseleave", () => sendHoverReveal("sidebar", false));
-topbarEl.addEventListener("mouseenter", () => sendHoverReveal("topbar", true));
-topbarEl.addEventListener("mouseleave", () => sendHoverReveal("topbar", false));
-
-document.getElementById("open-settings-btn").onclick = () => openDrawer("settings");
-document.getElementById("open-bookmarks-btn").onclick = () => openDrawer("bookmarks");
-document.getElementById("open-downloads-btn").onclick = () => openDrawer("downloads");
-document.getElementById("open-history-btn").onclick = () => openDrawer("history");
-document.getElementById("drawer-tab-settings").onclick = () => openDrawer("settings");
-document.getElementById("drawer-tab-bookmarks").onclick = () => openDrawer("bookmarks");
-document.getElementById("drawer-tab-history").onclick = () => openDrawer("history");
-document.getElementById("drawer-tab-downloads").onclick = () => openDrawer("downloads");
-document.getElementById("drawer-close").onclick = () => drawerEl.classList.add("hidden");
-
-if (bookmarkBtn) {
-  bookmarkBtn.onclick = async () => {
-    const current = activeTab();
-    const url = state.liveUrl || (current ? current.url : "https://duckduckgo.com");
-    const title = state.liveTitle || (current ? current.title : url);
-    await fetch("/api/bookmark", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, title }),
-    });
-    await syncFromCore();
-  };
-}
-
-document.getElementById("zoom-in").onclick = () =>
-  fetch("/api/zoom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ level: 0.5 }) });
-document.getElementById("zoom-out").onclick = () =>
-  fetch("/api/zoom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ level: -0.5 }) });
-document.getElementById("zoom-reset").onclick = () =>
-  fetch("/api/zoom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ level: 0.0 }) });
-
-window.openFindBar = () => {
-  findBarEl.classList.remove("hidden");
-  findInputEl.focus();
-  findInputEl.select();
-};
-findBarEl.onsubmit = (e) => {
-  e.preventDefault();
-  fetch("/api/find", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: findInputEl.value, forward: true, stop: false }) });
-};
-document.getElementById("find-next").onclick = () =>
-  fetch("/api/find", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: findInputEl.value, forward: true, stop: false }) });
-document.getElementById("find-prev").onclick = () =>
-  fetch("/api/find", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: findInputEl.value, forward: false, stop: false }) });
-document.getElementById("find-close").onclick = () => {
-  findBarEl.classList.add("hidden");
-  fetch("/api/find", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: "", stop: true }) });
-};
-
-async function savePrivacySettings() {
-  const payload = {
-    adblock_enabled: document.getElementById("opt-adblock").checked,
-    https_only: document.getElementById("opt-https").checked,
-    strip_params: document.getElementById("opt-strip").checked,
-  };
-  await fetch("/api/privacy", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  statusMsgEl.textContent = "Settings saved.";
-}
-
-document.getElementById("opt-adblock").onchange = savePrivacySettings;
-document.getElementById("opt-https").onchange = savePrivacySettings;
-document.getElementById("opt-strip").onchange = savePrivacySettings;
-
-document.getElementById("btn-clear-data").onclick = async () => {
-  await fetch("/api/clear-data", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cache: true, cookies: true }),
-  });
-  state.history = [];
-  renderHistory();
-  statusMsgEl.textContent = "Cache, cookies, and history cleared.";
-};
-
-document.getElementById("btn-update-filters").onclick = async () => {
-  await fetch("/api/update-filters", { method: "POST" });
-  statusMsgEl.textContent = "Updating ad blocker lists…";
-};
-
-document.querySelectorAll("[data-set-layout]").forEach((btn) => {
-  btn.onclick = () => setLayout(btn.dataset.setLayout);
-});
-
-const onNewTab = async () => {
-  await tabAction("create", { url: "https://duckduckgo.com", title: "New Tab" });
-};
-
-document.getElementById("new-tab-btn").onclick = onNewTab;
-document.getElementById("topbar-new-tab").onclick = onNewTab;
-
-document.getElementById("pin-current-btn").onclick = async () => {
-  const current = activeTab();
-  const url = state.liveUrl || (current ? current.url : "https://duckduckgo.com");
-  const title = state.liveTitle || (current ? current.title : url);
-  await fetch("/api/pinned", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "add", url, title }),
-  });
-  await syncFromCore();
-};
-
-document.getElementById("new-space-btn").onclick = async () => {
-  await fetch("/api/spaces", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "create", name: "" }),
-  });
-  await syncFromCore();
-};
-
-window.addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
-    e.preventDefault();
-    const input = role === "topbar" ? topbarUrlInput : sidebarUrlInput;
-    input.focus();
-    input.select();
-  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "t") {
-    e.preventDefault();
-    onNewTab();
-  }
-});
 
 async function syncStats() {
   try {
-    const res = await fetch("/api/stats");
-    if (!res.ok) return;
+    const res = await api("/api/stats");
+    if (res.status === 204) return;
     const data = await res.json();
-    state.blockedTrackers = data.blocked_count || 0;
-    state.history = data.history || [];
-    state.downloads = data.downloads || [];
+    setCoreOnline(true);
     state.liveUrl = data.live_url || "";
     state.liveTitle = data.live_title || "";
-    document.getElementById("blocked-count").textContent = String(state.blockedTrackers);
-    document.getElementById("opt-adblock").checked = !!data.adblock_enabled;
-    document.getElementById("opt-https").checked = !!data.https_only;
-    document.getElementById("opt-strip").checked = !!data.strip_params;
-    renderHistory();
-    renderBookmarks();
+    state.downloads = data.downloads || [];
+    if (state.blocked !== data.blocked_count) {
+      state.blocked = data.blocked_count || 0;
+      el("blocked-count").textContent = String(state.blocked);
+      const badge = el("blocked-badge");
+      badge.textContent = state.blocked > 99 ? "99+" : String(state.blocked);
+      badge.classList.toggle("hidden", state.blocked === 0);
+      el("shield-badge").title = `${state.blocked} ads and trackers blocked`;
+    }
+    syncToggle("opt-adblock", data.adblock_enabled);
+    syncToggle("opt-https", data.https_only);
+    syncToggle("opt-strip", data.strip_params);
+    const filterText = data.filter_status
+      ? `Filter lists: ${data.filter_status} · ${Number(data.rule_count || 0).toLocaleString()} rules`
+      : `Filter lists: ${Number(data.rule_count || 0).toLocaleString()} rules loaded`;
+    if (el("filter-status").textContent !== filterText) {
+      el("filter-status").textContent = filterText;
+    }
     renderDownloads();
+    syncUrlInputs();
+    syncBookmarkButtons();
   } catch {
-    // ignore
+    setCoreOnline(false);
   }
 }
 
-async function syncFromCore() {
-  try {
-    const res = await fetch("/api/state");
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data.theme) {
-      const root = document.documentElement.style;
-      root.setProperty("--bg", data.theme.background);
-      root.setProperty("--surface", data.theme.surface);
-      root.setProperty("--surface-hover", data.theme.surface_hover);
-      root.setProperty("--text", data.theme.text);
-      root.setProperty("--muted", data.theme.muted);
+function syncToggle(id, value) {
+  const input = el(id);
+  if (document.activeElement === input) return; // never fight the user
+  if (input.checked !== !!value) input.checked = !!value;
+}
+
+function applyTheme(theme) {
+  if (!theme) return;
+  const root = document.documentElement.style;
+  const map = {
+    background: "--bg",
+    surface: "--surface",
+    surface_hover: "--surface-hover",
+    text: "--text",
+    muted: "--muted",
+  };
+  for (const [key, cssVar] of Object.entries(map)) {
+    if (typeof theme[key] === "string" && HEX_COLOR.test(theme[key].trim())) {
+      root.setProperty(cssVar, theme[key].trim());
     }
-    if (data.state) {
-      state.workspaces = data.state.workspaces || [];
-      state.activeWorkspaceId = data.state.active_workspace_id || "ws-personal";
-      state.bookmarks = data.state.bookmarks || [];
-      state.pinned = data.state.pinned || [];
-      state.layout = LAYOUT_MODES.includes(data.state.layout) ? data.state.layout : "vertical";
-      document.body.dataset.autohide = data.state.auto_hide || "none";
-      const hideEl = document.getElementById("opt-autohide");
-      if (hideEl && data.state.auto_hide) hideEl.value = data.state.auto_hide;
-    }
-    render();
-  } catch {
-    // ignore
   }
 }
 
-syncFromCore();
-syncStats();
-setInterval(() => {
-  syncFromCore();
+async function navigate(rawUrl) {
+  await post("/api/navigate", { url: normalizeUrl(rawUrl) });
+  syncState();
+}
+
+async function tabAction(action, extra = {}) {
+  await post("/api/tabs", { action, ...extra });
+  syncState();
+}
+
+async function setLayout(mode) {
+  if (!LAYOUT_MODES.includes(mode)) return;
+  state.layout = mode;
+  document.body.dataset.layout = mode;
+  renderLayoutChips();
+  await post("/api/layout", { mode });
+  syncState();
+}
+
+function newTab() {
+  tabAction("create", { url: "https://duckduckgo.com", title: "New Tab" })
+    .then(() => focusUrlInput());
+}
+
+function focusUrlInput() {
+  const input = role === "topbar" || state.layout === "hybrid" || state.layout === "collapsed"
+    ? (role === "topbar" ? topbarUrlInput : sidebarUrlInput)
+    : sidebarUrlInput;
+  const visible = role === "topbar" ? topbarUrlInput : sidebarUrlInput;
+  const target = visible.offsetParent !== null || role === "topbar" ? visible : input;
+  target.focus();
+  target.select();
+}
+
+/* ---------------- rendering ---------------- */
+function renderChrome() {
+  document.body.dataset.layout = state.layout;
+  document.body.dataset.autohide = state.autoHide;
+  const ws = activeWorkspace();
+  if (ws) {
+    document.documentElement.style.setProperty("--accent", safeAccent(ws.accent));
+  }
+  renderLayoutChips();
+  const autohideSelect = el("opt-autohide");
+  if (document.activeElement !== autohideSelect && autohideSelect.value !== state.autoHide) {
+    autohideSelect.value = state.autoHide;
+  }
+  renderPinned();
+  renderSpaces();
+  renderTabs();
+  renderBookmarks();
+  renderHistory();
+  syncUrlInputs();
+  syncBookmarkButtons();
+}
+
+function renderLayoutChips() {
+  document.querySelectorAll("[data-set-layout]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.setLayout === state.layout);
+  });
+}
+
+function syncUrlInputs() {
+  const tab = activeTab();
+  const url = state.liveUrl || (tab ? tab.url : "");
+  for (const input of [sidebarUrlInput, topbarUrlInput]) {
+    if (document.activeElement !== input && input.value !== url) input.value = url;
+  }
+}
+
+function syncBookmarkButtons() {
+  const tab = activeTab();
+  const url = state.liveUrl || (tab ? tab.url : "");
+  const bookmarked = state.bookmarks.some((b) => b.url === url);
+  el("bookmark-btn").classList.toggle("bookmarked", bookmarked);
+  el("topbar-bookmark-btn").classList.toggle("bookmarked", bookmarked);
+}
+
+function renderPinned() {
+  const section = el("pinned-section");
+  section.classList.toggle("hidden", state.pinned.length === 0);
+  renderList(el("essentials-grid"), "pinned", state.pinned, () =>
+    state.pinned.map((site) => {
+      const btn = document.createElement("button");
+      btn.className = "essential-tile";
+      btn.dataset.focusKey = `pin:${site.url}`;
+      btn.title = `${site.title || site.url}\n${site.url}\nMiddle-click to unpin`;
+      btn.appendChild(faviconNode(site.url, site.title));
+      const label = document.createElement("span");
+      label.className = "tile-label";
+      label.textContent = site.title || hostOf(site.url) || site.url;
+      btn.appendChild(label);
+      btn.addEventListener("click", () =>
+        tabAction("create", { url: site.url, title: site.title || "" }));
+      btn.addEventListener("auxclick", async (e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        await post("/api/pinned", { action: "remove", url: site.url });
+        syncState();
+      });
+      return btn;
+    }));
+}
+
+function renderSpaces() {
+  if (state.editingSpaceId) return; // don't clobber an inline rename
+  const data = {
+    spaces: state.workspaces.map((w) => ({ id: w.id, name: w.name, accent: w.accent })),
+    active: state.activeWorkspaceId,
+  };
+  renderList(el("workspace-list"), "spaces", data, () =>
+    state.workspaces.map((w) => {
+      const btn = document.createElement("button");
+      btn.className = `workspace-btn${w.id === state.activeWorkspaceId ? " active" : ""}`;
+      btn.dataset.focusKey = `space:${w.id}`;
+      btn.title = state.workspaces.length > 1
+        ? `${w.name}\nDouble-click to rename · Middle-click to delete`
+        : `${w.name}\nDouble-click to rename`;
+      btn.appendChild(spaceIconNode(w));
+      const name = document.createElement("span");
+      name.className = "ws-name";
+      name.textContent = w.name;
+      btn.appendChild(name);
+      btn.addEventListener("click", () => switchWorkspace(w.id));
+      btn.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        startRenameSpace(btn, w);
+      });
+      btn.addEventListener("auxclick", async (e) => {
+        if (e.button !== 1 || state.workspaces.length <= 1) return;
+        e.preventDefault();
+        await post("/api/spaces", { action: "delete", id: w.id });
+        syncState();
+      });
+      return btn;
+    }));
+
+  renderList(el("topbar-workspaces"), "spaces-top", data, () =>
+    state.workspaces.map((w) => {
+      const btn = document.createElement("button");
+      btn.className = `workspace-chip${w.id === state.activeWorkspaceId ? " active" : ""}`;
+      btn.dataset.focusKey = `space-top:${w.id}`;
+      btn.title = w.name;
+      btn.appendChild(spaceIconNode(w));
+      const name = document.createElement("span");
+      name.className = "ws-name";
+      name.textContent = w.name;
+      btn.appendChild(name);
+      btn.addEventListener("click", () => switchWorkspace(w.id));
+      return btn;
+    }));
+}
+
+async function switchWorkspace(id) {
+  if (id === state.activeWorkspaceId) return;
+  await post("/api/workspace", { id });
+  syncState();
+}
+
+function startRenameSpace(btn, workspace) {
+  if (state.layout === "collapsed") return;
+  state.editingSpaceId = workspace.id;
+  const nameSpan = btn.querySelector(".ws-name");
+  const input = document.createElement("input");
+  input.className = "ws-rename-input";
+  input.value = workspace.name;
+  input.setAttribute("aria-label", "Rename space");
+  nameSpan.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = async (commit) => {
+    if (done) return;
+    done = true;
+    state.editingSpaceId = null;
+    signatures.delete("spaces");
+    signatures.delete("spaces-top");
+    const name = input.value.trim();
+    if (commit && name && name !== workspace.name) {
+      await post("/api/spaces", { action: "rename", id: workspace.id, name });
+    }
+    syncState();
+    renderSpaces();
+  };
+  input.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") finish(true);
+    else if (e.key === "Escape") finish(false);
+  });
+  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("click", (e) => e.stopPropagation());
+}
+
+function tabData() {
+  const ws = activeWorkspace();
+  return {
+    tabs: ws ? ws.tabs : [],
+    activeId: ws ? ws.active_tab_id : null,
+    split: state.splitTabIds,
+  };
+}
+
+function renderTabs() {
+  const { tabs, activeId, split } = tabData();
+  const inSplit = (id) => Array.isArray(split) && split.includes(id);
+
+  const sidebarChanged = renderList(el("tab-list"), "tabs", { tabs, activeId, split }, () =>
+    tabs.map((tab) => {
+      const li = document.createElement("li");
+      li.className = "tab-item"
+        + (tab.id === activeId ? " active" : "")
+        + (tab.sleeping ? " sleeping" : "")
+        + (inSplit(tab.id) ? " in-split" : "");
+      li.title = `${displayTitle(tab)}\n${tab.url}`;
+      li.tabIndex = 0;
+      li.dataset.focusKey = `tab:${tab.id}`;
+      li.appendChild(faviconNode(tab.url, displayTitle(tab)));
+      const title = document.createElement("span");
+      title.className = "tab-title";
+      title.textContent = displayTitle(tab);
+      li.appendChild(title);
+
+      const actions = document.createElement("span");
+      actions.className = "tab-actions";
+      const splitBtn = document.createElement("button");
+      splitBtn.className = "tab-action-btn tab-split-btn";
+      splitBtn.title = inSplit(tab.id) ? "Exit split view (Ctrl+\\)" : "Split view with this tab (Ctrl+\\)";
+      splitBtn.setAttribute("aria-label", "Toggle split view");
+      splitBtn.innerHTML = ICONS.split;
+      splitBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await post("/api/split", { tab_id: tab.id });
+        syncState();
+      });
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "tab-action-btn tab-close";
+      closeBtn.title = "Close tab (Ctrl+W)";
+      closeBtn.setAttribute("aria-label", "Close tab");
+      closeBtn.innerHTML = ICONS.close;
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        tabAction("close", { tab_id: tab.id });
+      });
+      actions.append(splitBtn, closeBtn);
+      li.appendChild(actions);
+
+      li.addEventListener("click", () => {
+        if (tab.id !== activeId) tabAction("activate", { tab_id: tab.id });
+      });
+      li.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          tabAction("activate", { tab_id: tab.id });
+        }
+      });
+      li.addEventListener("auxclick", (e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        tabAction("close", { tab_id: tab.id });
+      });
+      return li;
+    }));
+
+  const topbarChanged = renderList(el("topbar-tabs"), "tabs-top", { tabs, activeId, split }, () =>
+    tabs.map((tab) => {
+      const btn = document.createElement("button");
+      btn.className = "topbar-tab"
+        + (tab.id === activeId ? " active" : "")
+        + (inSplit(tab.id) ? " in-split" : "");
+      btn.title = `${displayTitle(tab)}\n${tab.url}`;
+      btn.dataset.focusKey = `tab-top:${tab.id}`;
+      btn.appendChild(faviconNode(tab.url, displayTitle(tab)));
+      const title = document.createElement("span");
+      title.className = "tab-title";
+      title.textContent = displayTitle(tab);
+      btn.appendChild(title);
+      const closeBtn = document.createElement("span");
+      closeBtn.className = "tab-action-btn tab-close";
+      closeBtn.title = "Close tab (Ctrl+W)";
+      closeBtn.innerHTML = ICONS.close;
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        tabAction("close", { tab_id: tab.id });
+      });
+      btn.appendChild(closeBtn);
+      btn.addEventListener("click", () => {
+        if (tab.id !== activeId) tabAction("activate", { tab_id: tab.id });
+      });
+      btn.addEventListener("auxclick", (e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        tabAction("close", { tab_id: tab.id });
+      });
+      return btn;
+    }));
+
+  // Keep the active tab visible when the strip/list overflows.
+  if (sidebarChanged) {
+    el("tab-list").querySelector(".tab-item.active")
+      ?.scrollIntoView({ block: "nearest" });
+  }
+  if (topbarChanged) {
+    el("topbar-tabs").querySelector(".topbar-tab.active")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
+function entryItem({ title, sub, meta, metaDone, url, staticItem }) {
+  const li = document.createElement("li");
+  li.className = `entry-item${staticItem ? " static" : ""}`;
+  if (url) li.title = url;
+  const main = document.createElement("div");
+  main.className = "entry-main";
+  const titleEl = document.createElement("span");
+  titleEl.className = "entry-title";
+  titleEl.textContent = title;
+  main.appendChild(titleEl);
+  if (sub) {
+    const subEl = document.createElement("span");
+    subEl.className = "entry-sub";
+    subEl.textContent = sub;
+    main.appendChild(subEl);
+  }
+  li.appendChild(main);
+  if (meta) {
+    const metaEl = document.createElement("span");
+    metaEl.className = `entry-meta${metaDone ? " done" : ""}`;
+    metaEl.textContent = meta;
+    li.appendChild(metaEl);
+  }
+  if (url && !staticItem) {
+    li.addEventListener("click", async () => {
+      closeDrawer();
+      await navigate(url);
+    });
+  }
+  return li;
+}
+
+function renderBookmarks() {
+  renderList(el("bookmarks-list"), "bookmarks", state.bookmarks, () =>
+    state.bookmarks.length === 0
+      ? [emptyState("No bookmarks yet")]
+      : state.bookmarks.map((bm) => entryItem({
+          title: bm.title || hostOf(bm.url) || bm.url,
+          sub: hostOf(bm.url),
+          url: bm.url,
+        })));
+}
+
+function renderHistory() {
+  renderList(el("history-list"), "history", state.history, () =>
+    state.history.length === 0
+      ? [emptyState("No history yet")]
+      : state.history.map((entry) => entryItem({
+          title: entry.title || hostOf(entry.url) || entry.url,
+          sub: hostOf(entry.url),
+          url: entry.url,
+        })));
+}
+
+function renderDownloads() {
+  renderList(el("downloads-list"), "downloads", state.downloads, () =>
+    state.downloads.length === 0
+      ? [emptyState("No downloads yet")]
+      : state.downloads.map((dl) => entryItem({
+          title: dl.file_name,
+          sub: dl.path || "",
+          meta: dl.complete ? "Done" : `${Math.max(0, Math.min(100, dl.percent || 0))}%`,
+          metaDone: !!dl.complete,
+          url: dl.path || "",
+          staticItem: true,
+        })));
+}
+
+/* ---------------- drawer ---------------- */
+function drawerNeedsExpand() {
+  return state.layout === "collapsed" || state.layout === "horizontal";
+}
+
+function openDrawer(panel) {
+  state.drawerPanel = panel;
+  const wasOpen = state.drawerOpen;
+  state.drawerOpen = true;
+  document.body.classList.add("drawer-open");
+  drawerEl.classList.remove("hidden");
+  for (const name of ["settings", "bookmarks", "history", "downloads"]) {
+    el(`drawer-tab-${name}`).classList.toggle("active", name === panel);
+    el(`panel-${name}`).classList.toggle("hidden", name !== panel);
+  }
+  if (!wasOpen && drawerNeedsExpand()) {
+    state.drawerExpandPosted = true;
+    post("/api/drawer", { open: true });
+  }
   syncStats();
-}, 1000);
+}
+
+function closeDrawer() {
+  if (!state.drawerOpen) return;
+  state.drawerOpen = false;
+  document.body.classList.remove("drawer-open");
+  drawerEl.classList.add("hidden");
+  if (state.drawerExpandPosted) {
+    state.drawerExpandPosted = false;
+    post("/api/drawer", { open: false });
+  }
+  maybePostHoverClose();
+}
+
+function toggleDrawer(panel) {
+  if (state.drawerOpen && state.drawerPanel === panel) closeDrawer();
+  else openDrawer(panel);
+}
+
+/* ---------------- find ---------------- */
+function findElements() {
+  return role === "topbar"
+    ? { form: el("topbar-find-form"), input: el("topbar-find-input"), urlForm: el("topbar-url-form") }
+    : { form: el("sidebar-find-form"), input: el("sidebar-find-input"), urlForm: null };
+}
+
+function openFindBar() {
+  const { form, input, urlForm } = findElements();
+  state.findOpen = true;
+  form.classList.remove("hidden");
+  if (urlForm) urlForm.classList.add("hidden");
+  input.focus();
+  input.select();
+}
+window.openFindBar = openFindBar;
+
+function closeFindBar() {
+  if (!state.findOpen) return;
+  const { form, urlForm } = findElements();
+  state.findOpen = false;
+  form.classList.add("hidden");
+  if (urlForm) urlForm.classList.remove("hidden");
+  post("/api/find", { query: "", forward: true, stop: true });
+}
+
+function runFind(forward) {
+  const { input } = findElements();
+  post("/api/find", { query: input.value, forward, stop: false });
+}
+
+for (const prefix of ["sidebar", "topbar"]) {
+  const form = el(`${prefix}-find-form`);
+  const input = el(`${prefix}-find-input`);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    runFind(!e.shiftKey);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runFind(!e.shiftKey);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeFindBar();
+    }
+    e.stopPropagation();
+  });
+  form.querySelector(".find-next").addEventListener("click", () => runFind(true));
+  form.querySelector(".find-prev").addEventListener("click", () => runFind(false));
+  form.querySelector(".find-close").addEventListener("click", closeFindBar);
+}
+
+/* ---------------- wiring ---------------- */
+el("sidebar-url-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  navigate(sidebarUrlInput.value);
+  sidebarUrlInput.blur();
+});
+el("topbar-url-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  navigate(topbarUrlInput.value);
+  topbarUrlInput.blur();
+});
+
+const navAction = (action) => post("/api/nav-action", { action });
+el("nav-back").addEventListener("click", () => navAction("back"));
+el("nav-forward").addEventListener("click", () => navAction("forward"));
+el("nav-reload").addEventListener("click", () => navAction("reload"));
+el("top-back").addEventListener("click", () => navAction("back"));
+el("top-forward").addEventListener("click", () => navAction("forward"));
+el("top-reload").addEventListener("click", () => navAction("reload"));
+el("pip-btn").addEventListener("click", () => post("/api/window-action", { action: "pip" }));
+el("topbar-pip").addEventListener("click", () => post("/api/window-action", { action: "pip" }));
+el("fs-btn").addEventListener("click", () => post("/api/window-action", { action: "fullscreen" }));
+el("topbar-fs").addEventListener("click", () => post("/api/window-action", { action: "fullscreen" }));
+
+function toggleCollapsed() {
+  setLayout(state.layout === "collapsed" ? "hybrid" : "collapsed");
+}
+el("sidebar-collapse-btn").addEventListener("click", toggleCollapsed);
+el("top-sidebar-toggle").addEventListener("click", toggleCollapsed);
+
+el("new-tab-btn").addEventListener("click", newTab);
+el("topbar-new-tab").addEventListener("click", newTab);
+
+async function pinCurrent() {
+  const tab = activeTab();
+  const url = state.liveUrl || (tab ? tab.url : "");
+  if (!url) return;
+  const title = state.liveTitle || (tab ? displayTitle(tab) : url);
+  await post("/api/pinned", { action: "add", url, title });
+  syncState();
+}
+el("pin-current-btn").addEventListener("click", pinCurrent);
+el("pin-current-collapsed-btn").addEventListener("click", pinCurrent);
+
+el("new-space-btn").addEventListener("click", async () => {
+  await post("/api/spaces", { action: "create", name: "" });
+  syncState();
+});
+
+async function toggleBookmark() {
+  const tab = activeTab();
+  const url = state.liveUrl || (tab ? tab.url : "");
+  if (!url) return;
+  const title = state.liveTitle || (tab ? displayTitle(tab) : url);
+  await post("/api/bookmark", { url, title });
+  syncState();
+}
+el("bookmark-btn").addEventListener("click", toggleBookmark);
+el("topbar-bookmark-btn").addEventListener("click", toggleBookmark);
+
+el("open-settings-btn").addEventListener("click", () => toggleDrawer("settings"));
+el("topbar-settings-btn").addEventListener("click", () => toggleDrawer("settings"));
+el("open-bookmarks-btn").addEventListener("click", () => toggleDrawer("bookmarks"));
+el("open-downloads-btn").addEventListener("click", () => toggleDrawer("downloads"));
+el("open-history-btn").addEventListener("click", () => toggleDrawer("history"));
+for (const name of ["settings", "bookmarks", "history", "downloads"]) {
+  el(`drawer-tab-${name}`).addEventListener("click", () => openDrawer(name));
+}
+el("drawer-close").addEventListener("click", closeDrawer);
+
+document.querySelectorAll("[data-set-layout]").forEach((btn) => {
+  btn.addEventListener("click", () => setLayout(btn.dataset.setLayout));
+});
+
+el("opt-autohide").addEventListener("change", async (e) => {
+  state.autoHide = e.target.value;
+  document.body.dataset.autohide = state.autoHide;
+  await post("/api/autohide", { mode: state.autoHide });
+  syncState();
+});
+
+el("zoom-in").addEventListener("click", () => post("/api/zoom", { level: 0.5 }));
+el("zoom-out").addEventListener("click", () => post("/api/zoom", { level: -0.5 }));
+el("zoom-reset").addEventListener("click", () => post("/api/zoom", { level: 0 }));
+
+async function savePrivacySettings() {
+  await post("/api/privacy", {
+    adblock_enabled: el("opt-adblock").checked,
+    https_only: el("opt-https").checked,
+    strip_params: el("opt-strip").checked,
+  });
+  statusMsgEl.textContent = "Settings saved.";
+}
+for (const id of ["opt-adblock", "opt-https", "opt-strip"]) {
+  el(id).addEventListener("change", savePrivacySettings);
+}
+
+el("btn-clear-data").addEventListener("click", async () => {
+  await post("/api/clear-data", { cache: true, cookies: true });
+  statusMsgEl.textContent = "Cache, cookies, and history cleared.";
+  syncState();
+  syncStats();
+});
+
+el("btn-update-filters").addEventListener("click", async () => {
+  statusMsgEl.textContent = "Updating filter lists…";
+  await post("/api/update-filters", {});
+  setTimeout(syncStats, 1500);
+});
+
+/* ---------------- auto-hide hover ---------------- */
+let hoverCloseTimer = null;
+function hoverPanel() {
+  return role === "topbar" ? "topbar" : "sidebar";
+}
+function hoverRelevant() {
+  const mode = state.autoHide;
+  return mode === "all" || mode === "zen" || mode === hoverPanel();
+}
+function urlInputFocused() {
+  return document.activeElement === sidebarUrlInput ||
+    document.activeElement === topbarUrlInput;
+}
+function maybePostHoverClose() {
+  if (!hoverRelevant() || state.hovering || state.drawerOpen || urlInputFocused()) return;
+  post("/api/hover-reveal", { panel: hoverPanel(), open: false });
+}
+const hoverTarget = role === "topbar" ? topbarEl : sidebarEl;
+hoverTarget.addEventListener("mouseenter", () => {
+  state.hovering = true;
+  clearTimeout(hoverCloseTimer);
+  if (hoverRelevant()) post("/api/hover-reveal", { panel: hoverPanel(), open: true });
+});
+hoverTarget.addEventListener("mouseleave", () => {
+  state.hovering = false;
+  clearTimeout(hoverCloseTimer);
+  hoverCloseTimer = setTimeout(maybePostHoverClose, 250);
+});
+for (const input of [sidebarUrlInput, topbarUrlInput]) {
+  input.addEventListener("blur", () => {
+    clearTimeout(hoverCloseTimer);
+    hoverCloseTimer = setTimeout(maybePostHoverClose, 250);
+  });
+}
+
+/* ---------------- keyboard ---------------- */
+window.addEventListener("keydown", (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+
+  if (e.key === "Escape") {
+    if (state.findOpen) { closeFindBar(); return; }
+    if (state.drawerOpen) { closeDrawer(); return; }
+    if (urlInputFocused()) document.activeElement.blur();
+    return;
+  }
+  if (!mod) return;
+
+  if (key === "l") {
+    e.preventDefault();
+    focusUrlInput();
+  } else if (key === "t" && !e.shiftKey) {
+    e.preventDefault();
+    newTab();
+  } else if (key === "t" && e.shiftKey) {
+    e.preventDefault();
+    tabAction("reopen");
+  } else if (key === "w") {
+    e.preventDefault();
+    const tab = activeTab();
+    if (tab) tabAction("close", { tab_id: tab.id });
+  } else if (key === "tab") {
+    e.preventDefault();
+    tabAction(e.shiftKey ? "cycle-prev" : "cycle-next");
+  } else if (key === "b") {
+    e.preventDefault();
+    toggleCollapsed();
+  } else if (key === "\\") {
+    e.preventDefault();
+    post("/api/split", {}).then(syncState);
+  } else if (key === "f") {
+    e.preventDefault();
+    openFindBar();
+  } else if (/^[1-9]$/.test(key)) {
+    e.preventDefault();
+    const ws = activeWorkspace();
+    if (!ws || ws.tabs.length === 0) return;
+    const index = key === "9" ? ws.tabs.length - 1 : Math.min(Number(key) - 1, ws.tabs.length - 1);
+    tabAction("activate", { tab_id: ws.tabs[index].id });
+  }
+});
+
+/* ---------------- polling ---------------- */
+async function pollState() {
+  await syncState();
+  setTimeout(pollState, 600);
+}
+async function pollStats() {
+  await syncStats();
+  setTimeout(pollStats, 2000);
+}
+pollState();
+pollStats();

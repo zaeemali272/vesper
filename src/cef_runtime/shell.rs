@@ -1,0 +1,272 @@
+//! Global shell state: window/panels, one BrowserView per tab, one
+//! RequestContext per workspace. Everything here is touched only on the
+//! CEF UI thread (command tasks + window delegate); the Mutex exists so
+//! handler callbacks can reach it, and the unsafe Send/Sync impls mirror
+//! the previous single-view runtime.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use cef::{
+    BrowserSettings, BrowserView, CefString, ImplBrowser, ImplBrowserHost, ImplBrowserView,
+    ImplPanel, ImplView, Panel, RequestContext, RequestContextSettings, View, Window,
+    browser_view_create, request_context_create_context,
+};
+
+use super::handlers::VesperClient;
+use super::layout::ContentDelegate;
+
+pub(crate) struct TabView {
+    pub view: BrowserView,
+    pub workspace_id: String,
+}
+
+pub(crate) struct Shell {
+    pub window: Window,
+    pub body_panel: Panel,
+    pub content_panel: Panel,
+    pub topbar_view: BrowserView,
+    pub chrome_view: BrowserView,
+    /// Live tab views by tab_id. Inactive views are detached from the
+    /// content panel and was_hidden(1), but kept alive so per-tab
+    /// history/scroll/form state survives switching.
+    pub tabs: HashMap<String, TabView>,
+    /// Tab ids currently attached to the content panel, in order
+    /// (1 normally, 2 in split view).
+    pub shown: Vec<String>,
+    pub active_tab: Option<String>,
+    pub split: Option<(String, String)>,
+    /// One isolated profile (cookies/storage/cache) per workspace.
+    pub contexts: HashMap<String, RequestContext>,
+    pub zoom: HashMap<String, f64>,
+    // Layout inputs, kept separate so transient states (drawer, focus
+    // reveal, PiP, fullscreen) never overwrite the persisted choices.
+    pub layout: String,
+    pub auto_hide: String,
+    pub hover_sidebar: bool,
+    pub hover_topbar: bool,
+    pub drawer_open: bool,
+    /// Transient reveal of an auto-hidden bar (Ctrl+L / find). Cleared on
+    /// hover-out or navigation; never writes back to `auto_hide`.
+    pub reveal: bool,
+    pub pip: bool,
+    pub pip_saved_bounds: Option<cef::Rect>,
+    pub fullscreen: bool,
+    pub data_dir: PathBuf,
+    pub frame_bg: u32,
+}
+
+// SAFETY: CEF views are only accessed on the CEF UI thread; the Mutex
+// serializes handler callbacks against command tasks.
+unsafe impl Send for Shell {}
+unsafe impl Sync for Shell {}
+
+static SHELL: Mutex<Option<Shell>> = Mutex::new(None);
+
+pub(crate) fn install(shell: Shell) {
+    if let Ok(mut guard) = SHELL.lock() {
+        *guard = Some(shell);
+    }
+}
+
+pub(crate) fn uninstall() {
+    if let Ok(mut guard) = SHELL.try_lock() {
+        *guard = None;
+    }
+}
+
+/// Run `f` with the shell if the window exists yet.
+pub(crate) fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
+    let mut guard = SHELL.lock().ok()?;
+    guard.as_mut().map(f)
+}
+
+impl Shell {
+    pub fn active_browser(&self) -> Option<cef::Browser> {
+        let tab_id = self.active_tab.as_ref()?;
+        self.tabs.get(tab_id)?.view.browser()
+    }
+
+    /// Get or create the isolated RequestContext for a workspace.
+    /// Cache path: <data_dir>/cef_cache/profiles/<workspace_id>, which is
+    /// under Settings.root_cache_path as CEF requires.
+    pub fn context_for(&mut self, workspace_id: &str) -> Option<RequestContext> {
+        if let Some(ctx) = self.contexts.get(workspace_id) {
+            return Some(ctx.clone());
+        }
+        let safe: String = workspace_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = if safe.is_empty() {
+            "default".into()
+        } else {
+            safe
+        };
+        let cache_path = self.data_dir.join("cef_cache").join("profiles").join(&safe);
+        let _ = std::fs::create_dir_all(&cache_path);
+        let settings = RequestContextSettings {
+            cache_path: CefString::from(cache_path.to_string_lossy().as_ref()),
+            persist_session_cookies: 1,
+            ..Default::default()
+        };
+        let ctx = request_context_create_context(Some(&settings), None)?;
+        self.contexts.insert(workspace_id.to_string(), ctx.clone());
+        Some(ctx)
+    }
+
+    /// Create a content BrowserView for a tab in its workspace profile.
+    pub fn create_tab_view(
+        &mut self,
+        tab_id: &str,
+        workspace_id: &str,
+        url: &str,
+    ) -> Option<BrowserView> {
+        let mut client = VesperClient::new(tab_id.to_string(), workspace_id.to_string());
+        let settings = BrowserSettings {
+            background_color: self.frame_bg,
+            ..Default::default()
+        };
+        let mut context = self.context_for(workspace_id);
+        let mut delegate = ContentDelegate::new();
+        browser_view_create(
+            Some(&mut client),
+            Some(&CefString::from(url)),
+            Some(&settings),
+            None,
+            context.as_mut(),
+            Some(&mut delegate),
+        )
+    }
+
+    /// Ensure a view exists for `tab_id`, creating it (loading `url`) if
+    /// this tab was sleeping. Returns true if a new view was created.
+    pub fn ensure_tab(&mut self, tab_id: &str, workspace_id: &str, url: &str) -> bool {
+        if let Some(existing) = self.tabs.get(tab_id) {
+            if existing.workspace_id == workspace_id {
+                return false;
+            }
+            // Tab moved to another workspace: its view belongs to the old
+            // profile, so destroy and recreate it in the right one.
+            self.destroy_tab(tab_id);
+        }
+        match self.create_tab_view(tab_id, workspace_id, url) {
+            Some(view) => {
+                self.tabs.insert(
+                    tab_id.to_string(),
+                    TabView {
+                        view,
+                        workspace_id: workspace_id.to_string(),
+                    },
+                );
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Attach the visible tab view(s) to the content panel: the split pair
+    /// side by side, otherwise just the active tab. Detached views get
+    /// was_hidden(1) so CEF stops painting/compositing them.
+    pub fn show_tabs(&mut self) {
+        let visible: Vec<String> = match &self.split {
+            Some((a, b)) if self.tabs.contains_key(a) && self.tabs.contains_key(b) => {
+                vec![a.clone(), b.clone()]
+            }
+            _ => match &self.active_tab {
+                Some(id) if self.tabs.contains_key(id) => vec![id.clone()],
+                _ => self
+                    .split
+                    .as_ref()
+                    .and_then(|(a, b)| {
+                        if self.tabs.contains_key(a) {
+                            Some(vec![a.clone()])
+                        } else if self.tabs.contains_key(b) {
+                            Some(vec![b.clone()])
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default(),
+            },
+        };
+
+        if visible != self.shown {
+            for id in &self.shown {
+                if let Some(tab) = self.tabs.get(id) {
+                    let mut view: View = (&tab.view).into();
+                    self.content_panel.remove_child_view(Some(&mut view));
+                    if let Some(host) = tab.view.browser().and_then(|b| b.host()) {
+                        host.was_hidden(1);
+                    }
+                }
+            }
+            for id in &visible {
+                if let Some(tab) = self.tabs.get(id) {
+                    let mut view: View = (&tab.view).into();
+                    self.content_panel.add_child_view(Some(&mut view));
+                    if let Some(host) = tab.view.browser().and_then(|b| b.host()) {
+                        host.was_hidden(0);
+                    }
+                }
+            }
+            self.shown = visible;
+        }
+
+        // Per-tab zoom, applied on every show (browser may have been
+        // created after the zoom level was stored).
+        for id in &self.shown.clone() {
+            let level = self.zoom.get(id).copied().unwrap_or(0.0);
+            if level != 0.0
+                && let Some(host) = self
+                    .tabs
+                    .get(id)
+                    .and_then(|t| t.view.browser())
+                    .and_then(|b| b.host())
+            {
+                host.set_zoom_level(level);
+            }
+        }
+    }
+
+    /// Destroy a tab's view for real (close browser + drop the view).
+    pub fn destroy_tab(&mut self, tab_id: &str) {
+        self.zoom.remove(tab_id);
+        if let Some((a, b)) = &self.split
+            && (a == tab_id || b == tab_id)
+        {
+            self.split = None;
+        }
+        if self.shown.iter().any(|id| id == tab_id) {
+            if let Some(tab) = self.tabs.get(tab_id) {
+                let mut view: View = (&tab.view).into();
+                self.content_panel.remove_child_view(Some(&mut view));
+            }
+            self.shown.retain(|id| id != tab_id);
+        }
+        if let Some(tab) = self.tabs.remove(tab_id)
+            && let Some(host) = tab.view.browser().and_then(|b| b.host())
+        {
+            host.close_browser(1);
+        }
+        if self.active_tab.as_deref() == Some(tab_id) {
+            self.active_tab = None;
+        }
+    }
+
+    pub fn focus_active_content(&self) {
+        if let Some(id) = &self.active_tab
+            && let Some(tab) = self.tabs.get(id)
+        {
+            let view: View = (&tab.view).into();
+            view.request_focus();
+        }
+    }
+}

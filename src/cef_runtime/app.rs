@@ -1,0 +1,444 @@
+//! App, browser-process handler, window delegate, and the entry points
+//! main.rs calls: `run_cef_browser` / `run_cef_subprocess`.
+
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+
+use cef::rc::Rc as _;
+use cef::{
+    App, BrowserProcessHandler, BrowserSettings, BrowserView, CefString, CommandLine, ImplApp,
+    ImplBrowserProcessHandler, ImplCommandLine, ImplPanel, ImplPanelDelegate, ImplViewDelegate,
+    ImplWindow, ImplWindowDelegate, Rect, Settings, ThreadId, View, Window, WindowDelegate,
+    WrapApp, WrapBrowserProcessHandler, WrapWindowDelegate, args::Args, browser_view_create,
+    execute_process, initialize, panel_create, post_task, quit_message_loop, run_message_loop,
+    shutdown, window_create_top_level, wrap_app, wrap_browser_process_handler,
+    wrap_window_delegate,
+};
+use directories::ProjectDirs;
+
+use crate::ipc::{self, AppContext, TabRef, UiCommand};
+use crate::privacy::PrivacyEngine;
+use crate::theme::Theme;
+use crate::workspace::BrowserState;
+
+use super::commands::{self, CommandTask};
+use super::handlers::VesperClient;
+use super::layout::{ContentDelegate, SidebarDelegate, TopbarDelegate, apply_layout};
+use super::shell::{self, Shell, TabView};
+use super::{CHROME_PORT, parse_hex_argb};
+
+/// What the window needs before core state is reachable: the initially
+/// active tab (only its view is created at startup; the rest sleep until
+/// first activation), layout inputs, and the data directory.
+#[derive(Clone)]
+struct InitialState {
+    active_tab: Option<TabRef>,
+    layout: String,
+    auto_hide: String,
+    split: Option<(TabRef, TabRef)>,
+    data_dir: PathBuf,
+    frame_bg: u32,
+}
+
+impl Default for InitialState {
+    fn default() -> Self {
+        Self {
+            active_tab: None,
+            layout: "vertical".into(),
+            auto_hide: "none".into(),
+            split: None,
+            data_dir: std::env::temp_dir().join("vesper-data"),
+            frame_bg: parse_hex_argb("#14181a"),
+        }
+    }
+}
+
+wrap_window_delegate! {
+    struct VesperWindowDelegate {
+        topbar_view: BrowserView,
+        chrome_view: BrowserView,
+        initial_view: Option<BrowserView>,
+        initial_context: Option<cef::RequestContext>,
+        initial: InitialState,
+    }
+
+    impl ViewDelegate {}
+
+    impl PanelDelegate {}
+
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else { return };
+            let (Some(body_panel), Some(content_panel)) =
+                (panel_create(None), panel_create(None))
+            else {
+                return;
+            };
+
+            let mut top_v: View = (&self.topbar_view).into();
+            let mut body_v: View = (&body_panel).into();
+            let mut chrome_v: View = (&self.chrome_view).into();
+            let mut content_v: View = (&content_panel).into();
+
+            body_panel.add_child_view(Some(&mut chrome_v));
+            body_panel.add_child_view(Some(&mut content_v));
+            window.add_child_view(Some(&mut top_v));
+            window.add_child_view(Some(&mut body_v));
+
+            let mut shell = Shell {
+                window: window.clone(),
+                body_panel,
+                content_panel,
+                topbar_view: self.topbar_view.clone(),
+                chrome_view: self.chrome_view.clone(),
+                tabs: Default::default(),
+                shown: Vec::new(),
+                active_tab: None,
+                split: self
+                    .initial
+                    .split
+                    .as_ref()
+                    .map(|((a, _, _), (b, _, _))| (a.clone(), b.clone())),
+                contexts: Default::default(),
+                zoom: Default::default(),
+                layout: self.initial.layout.clone(),
+                auto_hide: self.initial.auto_hide.clone(),
+                hover_sidebar: false,
+                hover_topbar: false,
+                drawer_open: false,
+                reveal: false,
+                pip: false,
+                pip_saved_bounds: None,
+                fullscreen: false,
+                data_dir: self.initial.data_dir.clone(),
+                frame_bg: self.initial.frame_bg,
+            };
+
+            if let (Some(ctx), Some((_, workspace_id, _))) =
+                (&self.initial_context, &self.initial.active_tab)
+            {
+                shell.contexts.insert(workspace_id.clone(), ctx.clone());
+            }
+            if let (Some(view), Some((tab_id, workspace_id, _))) =
+                (&self.initial_view, &self.initial.active_tab)
+            {
+                shell.tabs.insert(
+                    tab_id.clone(),
+                    TabView {
+                        view: view.clone(),
+                        workspace_id: workspace_id.clone(),
+                    },
+                );
+                shell.active_tab = Some(tab_id.clone());
+            }
+            if let Some(((a, a_ws, a_url), (b, b_ws, b_url))) = &self.initial.split {
+                shell.ensure_tab(a, a_ws, a_url);
+                shell.ensure_tab(b, b_ws, b_url);
+            }
+            shell.show_tabs();
+            apply_layout(&mut shell);
+            shell::install(shell);
+
+            window.set_title(Some(&CefString::from("Vesper")));
+            window.show();
+        }
+
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            shell::uninstall();
+            quit_message_loop();
+        }
+
+        fn on_window_bounds_changed(&self, window: Option<&mut Window>, _new_bounds: Option<&Rect>) {
+            // May fire synchronously from set_bounds while the shell lock
+            // is held: only read the window, post any state sync.
+            if let Some(win) = window {
+                commands::post_sync_fullscreen(win.is_fullscreen() != 0);
+            }
+        }
+
+        fn can_resize(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int { 1 }
+        fn can_maximize(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int { 1 }
+        fn can_minimize(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int { 1 }
+        fn can_close(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int { 1 }
+
+        fn initial_bounds(&self, _window: Option<&mut Window>) -> Rect {
+            Rect { x: 60, y: 40, width: 1400, height: 860 }
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct VesperBrowserProcessHandler {
+        initial: InitialState,
+    }
+
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            let settings = BrowserSettings {
+                background_color: self.initial.frame_bg,
+                ..Default::default()
+            };
+
+            // Chrome views use the global context (empty tab/workspace ids).
+            let mut topbar_client = VesperClient::new(String::new(), String::new());
+            let mut chrome_client = VesperClient::new(String::new(), String::new());
+            let topbar_url =
+                CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=topbar").as_str());
+            let chrome_url =
+                CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=sidebar").as_str());
+            let mut topbar_delegate = TopbarDelegate::new();
+            let mut sidebar_delegate = SidebarDelegate::new();
+
+            let topbar_view = browser_view_create(
+                Some(&mut topbar_client),
+                Some(&topbar_url),
+                Some(&settings),
+                None,
+                None,
+                Some(&mut topbar_delegate),
+            );
+            let chrome_view = browser_view_create(
+                Some(&mut chrome_client),
+                Some(&chrome_url),
+                Some(&settings),
+                None,
+                None,
+                Some(&mut sidebar_delegate),
+            );
+
+            // Only the active tab gets a view at startup; other tabs are
+            // sleeping and materialize on first activation. Its workspace
+            // profile context is created by the shell on demand — but the
+            // view needs it now, so build a throwaway shell-less context
+            // through the same path logic.
+            let mut initial_context = None;
+            let initial_view = self.initial.active_tab.as_ref().and_then(
+                |(tab_id, workspace_id, url)| {
+                    let mut client =
+                        VesperClient::new(tab_id.clone(), workspace_id.clone());
+                    let mut delegate = ContentDelegate::new();
+                    initial_context = create_workspace_context(
+                        &self.initial.data_dir,
+                        workspace_id,
+                    );
+                    browser_view_create(
+                        Some(&mut client),
+                        Some(&CefString::from(url.as_str())),
+                        Some(&settings),
+                        None,
+                        initial_context.as_mut(),
+                        Some(&mut delegate),
+                    )
+                },
+            );
+
+            if let (Some(topbar_view), Some(chrome_view)) = (topbar_view, chrome_view) {
+                let mut delegate = VesperWindowDelegate::new(
+                    topbar_view,
+                    chrome_view,
+                    initial_view,
+                    initial_context,
+                    self.initial.clone(),
+                );
+                let _ = window_create_top_level(Some(&mut delegate));
+            }
+        }
+    }
+}
+
+/// Same profile path the shell uses; duplicated here because the initial
+/// view is created before the shell exists. CEF returns the same context
+/// for the same cache_path, and the shell caches its own handle later.
+fn create_workspace_context(
+    data_dir: &std::path::Path,
+    workspace_id: &str,
+) -> Option<cef::RequestContext> {
+    let safe: String = workspace_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = if safe.is_empty() {
+        "default".into()
+    } else {
+        safe
+    };
+    let cache_path = data_dir.join("cef_cache").join("profiles").join(&safe);
+    let _ = std::fs::create_dir_all(&cache_path);
+    let settings = cef::RequestContextSettings {
+        cache_path: CefString::from(cache_path.to_string_lossy().as_ref()),
+        persist_session_cookies: 1,
+        ..Default::default()
+    };
+    cef::request_context_create_context(Some(&settings), None)
+}
+
+wrap_app! {
+    struct VesperApp {
+        initial: InitialState,
+    }
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let Some(cmd) = command_line else { return };
+            // Conservative defaults: no forced GL backend, no GPU blocklist
+            // override, no forced dark mode (the chrome theme handles it).
+            // Forcing those is a classic source of video tearing/choppiness.
+            let mut features = "WebUIDarkMode,OverlayScrollbar,TouchpadOverscrollHistoryNavigation"
+                .to_string();
+            if std::env::var_os("VESPER_GPU_TWEAKS").is_some() {
+                features.push_str(",VaapiVideoDecoder");
+                cmd.append_switch(Some(&CefString::from("enable-gpu-rasterization")));
+            }
+            cmd.append_switch_with_value(
+                Some(&CefString::from("enable-features")),
+                Some(&CefString::from(features.as_str())),
+            );
+            #[cfg(target_os = "linux")]
+            cmd.append_switch_with_value(
+                Some(&CefString::from("ozone-platform-hint")),
+                Some(&CefString::from("auto")),
+            );
+            if std::env::var_os("VESPER_SW_RENDER").is_some() {
+                cmd.append_switch(Some(&CefString::from("disable-gpu")));
+                cmd.append_switch(Some(&CefString::from("disable-gpu-compositing")));
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(VesperBrowserProcessHandler::new(self.initial.clone()))
+        }
+    }
+}
+
+pub fn run_cef_subprocess() -> Option<i32> {
+    let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+    let args = Args::new();
+    let mut app = VesperApp::new(InitialState::default());
+    let sub_exit = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if sub_exit >= 0 { Some(sub_exit) } else { None }
+}
+
+pub fn run_cef_browser(
+    start_url: &str,
+    privacy: PrivacyEngine,
+    theme: Theme,
+    state: BrowserState,
+) -> i32 {
+    let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+    let args = Args::new();
+
+    let data_dir = ProjectDirs::from("org", "vesper", "Vesper")
+        .map(|d| d.data_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("vesper-data"));
+    let _ = std::fs::create_dir_all(&data_dir);
+    let session_path = data_dir.join("session.json");
+
+    let active_tab = state.active_tab().map(|tab| {
+        let url = if start_url.is_empty() {
+            tab.url.clone()
+        } else {
+            start_url.to_string()
+        };
+        (tab.id.clone(), state.active_workspace_id.clone(), url)
+    });
+    let initial = InitialState {
+        active_tab,
+        layout: state.layout.clone(),
+        auto_hide: state.auto_hide.clone(),
+        split: state.split_tab_ids.as_ref().and_then(|(a, b)| {
+            let member = |tab_id: &str| {
+                state.workspace_of_tab(tab_id).and_then(|ws| {
+                    ws.tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| (t.id.clone(), ws.id.clone(), t.url.clone()))
+                })
+            };
+            Some((member(a)?, member(b)?))
+        }),
+        data_dir: data_dir.clone(),
+        frame_bg: parse_hex_argb(&theme.surface),
+    };
+
+    let mut app = VesperApp::new(initial.clone());
+    let sub_exit = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if sub_exit >= 0 {
+        return sub_exit;
+    }
+
+    // Core: IPC server (chrome UI + live-event application) on 7879, and
+    // the UiCommand channel forwarded onto the CEF UI thread as tasks.
+    let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
+    let ctx = Arc::new(AppContext::new(
+        privacy,
+        theme,
+        state,
+        Some(session_path),
+        Some(cmd_tx),
+        data_dir.clone(),
+    ));
+    std::thread::spawn(move || {
+        if let Err(err) = ipc::serve(ctx, CHROME_PORT) {
+            eprintln!("Vesper IPC server failed: {err}");
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok(cmd) = cmd_rx.recv() {
+            let mut task = CommandTask::new(cmd);
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+        }
+    });
+
+    let root_cache = data_dir.join("cef_cache");
+    let profile_cache = root_cache.join("default");
+    let _ = std::fs::create_dir_all(&profile_cache);
+
+    let settings = Settings {
+        // Sandbox on by default. VESPER_NO_SANDBOX=1 is the escape hatch
+        // for environments without unprivileged user namespaces (some
+        // NixOS/hardened setups), where CEF otherwise fails to start.
+        no_sandbox: if std::env::var_os("VESPER_NO_SANDBOX").is_some() {
+            1
+        } else {
+            0
+        },
+        persist_session_cookies: 1,
+        background_color: initial.frame_bg,
+        root_cache_path: CefString::from(root_cache.to_string_lossy().as_ref()),
+        cache_path: CefString::from(profile_cache.to_string_lossy().as_ref()),
+        ..Default::default()
+    };
+
+    if initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    ) == 0
+    {
+        eprintln!("Failed to initialize CEF");
+        return 1;
+    }
+
+    run_message_loop();
+    shutdown();
+    0
+}

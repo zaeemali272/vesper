@@ -2,6 +2,9 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 
+/// Browser chrome palette. These defaults must match the CSS variables in
+/// `ui/styles.css` exactly, so first paint and post-sync paint are identical
+/// (no colour flash when the state arrives).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Theme {
     pub background: String,
@@ -15,12 +18,12 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            background: "#11111b".into(),
-            surface: "#1e1e2e".into(),
-            surface_hover: "#313244".into(),
-            accent: "#89b4fa".into(),
-            text: "#cdd6f4".into(),
-            muted: "#a6adc8".into(),
+            background: "#0c0f10".into(),
+            surface: "#14181a".into(),
+            surface_hover: "#1f2629".into(),
+            accent: "#8fd0a8".into(),
+            text: "#e7ebe9".into(),
+            muted: "#9aa5a0".into(),
         }
     }
 }
@@ -37,19 +40,23 @@ impl Theme {
             return theme;
         };
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(bg) = val.get("background").and_then(|v| v.as_str()) {
-                theme.background = bg.to_string();
-            }
-            if let Some(surf) = val.get("surface_container").and_then(|v| v.as_str()) {
-                theme.surface = surf.to_string();
-            }
-            if let Some(acc) = val.get("primary").and_then(|v| v.as_str()) {
-                theme.accent = acc.to_string();
-            }
-            if let Some(txt) = val.get("on_surface").and_then(|v| v.as_str()) {
-                theme.text = txt.to_string();
-            }
+            let pick = |key: &str, slot: &mut String| {
+                if let Some(v) = val.get(key).and_then(|v| v.as_str())
+                    && is_hex_color(v)
+                {
+                    *slot = v.to_string();
+                }
+            };
+            pick("background", &mut theme.background);
+            pick("surface_container", &mut theme.surface);
+            pick("primary", &mut theme.accent);
+            pick("on_surface", &mut theme.text);
         }
         theme
     }
+}
+
+fn is_hex_color(v: &str) -> bool {
+    let hex = v.trim().strip_prefix('#').unwrap_or("");
+    matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
 }

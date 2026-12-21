@@ -1,0 +1,309 @@
+//! UiCommand execution on the CEF UI thread, plus the direct actions the
+//! keyboard handler triggers locally (focus search, zoom, fullscreen).
+
+use cef::rc::Rc as _;
+use cef::{
+    CefString, ImplBrowser, ImplBrowserHost, ImplBrowserView, ImplCookieManager, ImplFrame,
+    ImplRequestContext, ImplTask, ImplView, ImplWindow, Rect, Task, ThreadId, View, WrapTask,
+    cookie_manager_get_global_manager, post_task, request_context_get_global_context, wrap_task,
+};
+
+use crate::ipc::UiCommand;
+
+use super::layout::apply_layout;
+use super::shell::{Shell, with_shell};
+
+wrap_task! {
+    pub(crate) struct CommandTask {
+        cmd: UiCommand,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            execute_command(&self.cmd);
+        }
+    }
+}
+
+// Posted from display/window callbacks that may fire synchronously while
+// the shell lock is held; syncs fullscreen state without re-entering it.
+wrap_task! {
+    pub(crate) struct SyncFullscreenTask {
+        active: bool,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            with_shell(|shell| {
+                if shell.fullscreen != self.active {
+                    shell.fullscreen = self.active;
+                    apply_layout(shell);
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn post_sync_fullscreen(active: bool) {
+    let mut task = SyncFullscreenTask::new(active);
+    let _ = post_task(ThreadId::UI, Some(&mut task));
+}
+
+fn load_in_tab(shell: &mut Shell, tab_id: &str, url: &str) {
+    if let Some(browser) = shell.tabs.get(tab_id).and_then(|t| t.view.browser())
+        && let Some(frame) = browser.main_frame()
+    {
+        frame.load_url(Some(&CefString::from(url)));
+    }
+}
+
+fn activate(shell: &mut Shell, tab_id: &str, workspace_id: &str, url: &str, load: bool) {
+    let created = shell.ensure_tab(tab_id, workspace_id, url);
+    if load && !created {
+        load_in_tab(shell, tab_id, url);
+    }
+    shell.active_tab = Some(tab_id.to_string());
+    shell.show_tabs();
+    apply_layout(shell);
+    shell.focus_active_content();
+}
+
+pub(crate) fn execute_command(cmd: &UiCommand) {
+    with_shell(|shell| match cmd {
+        UiCommand::Navigate {
+            tab_id,
+            workspace_id,
+            url,
+        } => {
+            shell.reveal = false;
+            activate(shell, tab_id, workspace_id, url, true);
+        }
+        UiCommand::OpenTab {
+            tab_id,
+            workspace_id,
+            url,
+        } => activate(shell, tab_id, workspace_id, url, true),
+        UiCommand::ActivateTab {
+            tab_id,
+            workspace_id,
+            url,
+        } => activate(shell, tab_id, workspace_id, url, false),
+        UiCommand::CloseTab {
+            tab_id,
+            activate: next,
+        } => {
+            shell.destroy_tab(tab_id);
+            if let Some((next_id, workspace_id, url)) = next {
+                let created = shell.ensure_tab(next_id, workspace_id, url);
+                let _ = created;
+                shell.active_tab = Some(next_id.clone());
+            }
+            shell.show_tabs();
+            apply_layout(shell);
+            shell.focus_active_content();
+        }
+        UiCommand::SplitView { pair } => {
+            shell.split = pair
+                .as_ref()
+                .map(|((a, _, _), (b, _, _))| (a.clone(), b.clone()));
+            if let Some(((a, a_ws, a_url), (b, b_ws, b_url))) = pair {
+                // Materialize sleeping members, keep the active tab if it
+                // is one of the pair.
+                shell.ensure_tab(a, a_ws, a_url);
+                shell.ensure_tab(b, b_ws, b_url);
+                let active = shell.active_tab.clone().unwrap_or_default();
+                if active != *a && active != *b {
+                    shell.active_tab = Some(a.clone());
+                }
+            }
+            shell.show_tabs();
+            apply_layout(shell);
+        }
+        UiCommand::SetLayout(mode) => {
+            shell.layout = mode.clone();
+            apply_layout(shell);
+        }
+        UiCommand::SetAutoHide(mode) => {
+            shell.auto_hide = mode.clone();
+            shell.hover_sidebar = false;
+            shell.hover_topbar = false;
+            shell.reveal = false;
+            apply_layout(shell);
+        }
+        UiCommand::HoverReveal { panel, open } => {
+            match panel.as_str() {
+                "sidebar" => shell.hover_sidebar = *open,
+                "topbar" => shell.hover_topbar = *open,
+                _ => {}
+            }
+            if !open {
+                shell.reveal = false;
+            }
+            if shell.auto_hide != "none" {
+                apply_layout(shell);
+            }
+        }
+        UiCommand::DrawerExpand { open } => {
+            shell.drawer_open = *open;
+            apply_layout(shell);
+        }
+        UiCommand::NavAction(action) => nav_action(shell, action),
+        UiCommand::Zoom(delta) => zoom_active(shell, *delta),
+        UiCommand::Find {
+            query,
+            forward,
+            stop,
+        } => {
+            if let Some(host) = shell.active_browser().and_then(|b| b.host()) {
+                if *stop || query.is_empty() {
+                    host.stop_finding(1);
+                } else {
+                    host.find(
+                        Some(&CefString::from(query.as_str())),
+                        if *forward { 1 } else { 0 },
+                        0,
+                        1,
+                    );
+                }
+            }
+        }
+        UiCommand::FocusSearchBar => focus_search_bar(shell),
+        UiCommand::TogglePip => toggle_pip(shell),
+        UiCommand::ToggleFullscreen => {
+            let next = !shell.fullscreen;
+            set_fullscreen(shell, next);
+        }
+        UiCommand::ClearData { cache, cookies } => clear_data(shell, *cache, *cookies),
+    });
+}
+
+pub(crate) fn nav_action(shell: &Shell, action: &str) {
+    if let Some(browser) = shell.active_browser() {
+        match action {
+            "back" => browser.go_back(),
+            "forward" => browser.go_forward(),
+            "reload" => browser.reload(),
+            "stop" => browser.stop_load(),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn zoom_active(shell: &mut Shell, delta: f64) {
+    let Some(tab_id) = shell.active_tab.clone() else {
+        return;
+    };
+    let level = if delta == 0.0 {
+        0.0
+    } else {
+        (shell.zoom.get(&tab_id).copied().unwrap_or(0.0) + delta).clamp(-3.0, 4.0)
+    };
+    shell.zoom.insert(tab_id, level);
+    if let Some(host) = shell.active_browser().and_then(|b| b.host()) {
+        host.set_zoom_level(level);
+    }
+}
+
+/// Focus the URL input in whichever chrome bar the layout shows,
+/// transiently revealing it if auto-hidden (stored mode untouched).
+pub(crate) fn focus_search_bar(shell: &mut Shell) {
+    shell.reveal = true;
+    apply_layout(shell);
+    let use_topbar = matches!(shell.layout.as_str(), "horizontal" | "hybrid" | "collapsed");
+    let (view, selector) = if use_topbar {
+        (&shell.topbar_view, "#topbar-url-input")
+    } else {
+        (&shell.chrome_view, "#sidebar-url-input")
+    };
+    let v: View = view.into();
+    v.request_focus();
+    if let Some(frame) = view.browser().and_then(|b| b.main_frame()) {
+        let js = format!(
+            "setTimeout(() => {{ const el = document.querySelector('{selector}'); \
+             if (el) {{ el.focus(); el.select(); }} }}, 20);"
+        );
+        frame.execute_java_script(Some(&CefString::from(js.as_str())), None, 0);
+    }
+}
+
+/// Open the find bar in the visible chrome bar (same choice as search).
+pub(crate) fn open_find_bar(shell: &mut Shell) {
+    shell.reveal = true;
+    apply_layout(shell);
+    let use_topbar = matches!(shell.layout.as_str(), "horizontal" | "hybrid" | "collapsed");
+    let view = if use_topbar {
+        &shell.topbar_view
+    } else {
+        &shell.chrome_view
+    };
+    let v: View = view.into();
+    v.request_focus();
+    if let Some(frame) = view.browser().and_then(|b| b.main_frame()) {
+        frame.execute_java_script(
+            Some(&CefString::from(
+                "window.openFindBar && window.openFindBar();",
+            )),
+            None,
+            0,
+        );
+    }
+}
+
+fn toggle_pip(shell: &mut Shell) {
+    if !shell.pip {
+        let bounds = shell.window.bounds();
+        shell.pip_saved_bounds = Some(bounds.clone());
+        shell.pip = true;
+        shell.window.set_always_on_top(1);
+        shell.window.set_bounds(Some(&Rect {
+            x: bounds.x + bounds.width - 480 - 16,
+            y: bounds.y + bounds.height - 270 - 16,
+            width: 480,
+            height: 270,
+        }));
+        apply_layout(shell);
+    } else {
+        shell.pip = false;
+        shell.window.set_always_on_top(0);
+        if let Some(bounds) = shell.pip_saved_bounds.take() {
+            shell.window.set_bounds(Some(&bounds));
+        }
+        apply_layout(shell);
+    }
+}
+
+pub(crate) fn set_fullscreen(shell: &mut Shell, active: bool) {
+    shell.fullscreen = active;
+    shell.window.set_fullscreen(if active { 1 } else { 0 });
+    apply_layout(shell);
+    if !active {
+        // Also leave any page-element fullscreen.
+        if let Some(frame) = shell.active_browser().and_then(|b| b.main_frame()) {
+            frame.execute_java_script(
+                Some(&CefString::from(
+                    "if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }",
+                )),
+                None,
+                0,
+            );
+        }
+    }
+}
+
+fn clear_data(shell: &Shell, cache: bool, cookies: bool) {
+    // Never delete cache directories under a running CEF; use the APIs.
+    if cookies && let Some(mgr) = cookie_manager_get_global_manager(None) {
+        let _ = mgr.delete_cookies(None, None, None);
+    }
+    if cache && let Some(ctx) = request_context_get_global_context() {
+        ctx.clear_http_cache(None);
+    }
+    for ctx in shell.contexts.values() {
+        if cookies && let Some(mgr) = ctx.cookie_manager(None) {
+            let _ = mgr.delete_cookies(None, None, None);
+        }
+        if cache {
+            ctx.clear_http_cache(None);
+        }
+    }
+}

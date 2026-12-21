@@ -4,7 +4,14 @@ use std::process::Command;
 
 pub const DEFAULT_FILTER_SOURCES: &[(&str, &str)] = &[
     ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
-    ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
+    (
+        "easyprivacy.txt",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
+    (
+        "ubo-filters.txt",
+        "https://ublockorigin.github.io/uAssets/filters/filters.txt",
+    ),
 ];
 
 /// Manages local EasyList / EasyPrivacy filter files inside `data_dir/filters`.
@@ -31,15 +38,15 @@ impl FilterManager {
         let mut rules = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("txt") {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    rules.extend(
-                        text.lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty() && !l.starts_with('!'))
-                            .map(ToOwned::to_owned),
-                    );
-                }
+            if path.extension().and_then(|e| e.to_str()) == Some("txt")
+                && let Ok(text) = fs::read_to_string(&path)
+            {
+                rules.extend(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('!'))
+                        .map(ToOwned::to_owned),
+                );
             }
         }
         rules
@@ -53,11 +60,28 @@ impl FilterManager {
             let dest = self.dir.join(name);
             let tmp = self.dir.join(format!("{name}.tmp"));
             let status = Command::new("curl")
-                .args(["-fsSL", "--max-time", "20", "-o"])
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "30",
+                    "--max-filesize",
+                    "20971520",
+                    "-o",
+                ])
                 .arg(&tmp)
                 .arg(url)
                 .status()?;
-            if status.success() {
+            // Never replace a good list with an error page or empty file.
+            let looks_like_list = fs::read_to_string(&tmp)
+                .map(|text| {
+                    text.len() > 1024
+                        && text
+                            .lines()
+                            .take(20)
+                            .any(|l| l.starts_with('!') || l.starts_with("[Adblock"))
+                })
+                .unwrap_or(false);
+            if status.success() && looks_like_list {
                 fs::rename(&tmp, &dest)?;
                 updated += 1;
             } else {

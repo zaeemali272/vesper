@@ -30,8 +30,18 @@ impl<'a> CefBridge<'a> {
     }
 
     /// Storage partition path for a workspace's isolated `CefRequestContext`.
+    /// The id is sanitized so a crafted session file cannot escape the dir.
     pub fn workspace_profile_dir(&self, workspace_id: &str) -> PathBuf {
-        self.profiles_dir.join(workspace_id)
+        let safe: String = workspace_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        let safe = if safe.is_empty() {
+            "default".to_string()
+        } else {
+            safe
+        };
+        self.profiles_dir.join(safe)
     }
 
     /// Mirrors `CefResourceRequestHandler::OnBeforeResourceLoad`.
@@ -41,8 +51,17 @@ impl<'a> CefBridge<'a> {
         source_url: &str,
         resource_type: &str,
     ) -> RequestDecision {
-        let sanitized = self.privacy.sanitize_url(url);
-        if self.privacy.should_block(&sanitized, source_url, resource_type) {
+        // Only main-frame navigations are rewritten; subresource URLs are
+        // left byte-for-byte intact (signed URLs, mixed content).
+        let sanitized = if resource_type == "document" {
+            self.privacy.sanitize_url(url)
+        } else {
+            url.to_string()
+        };
+        if self
+            .privacy
+            .should_block(&sanitized, source_url, resource_type)
+        {
             RequestDecision::Cancel
         } else {
             RequestDecision::Continue(sanitized)
