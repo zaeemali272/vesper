@@ -45,10 +45,10 @@ svg {
 button { font: inherit; }
 .hidden { display: none !important; }
 
-::-webkit-scrollbar { width: 9px; height: 9px; background: transparent; }
+::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-button { display: none; }
-::-webkit-scrollbar-thumb { background: rgba(154, 165, 160, 0.55); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-thumb { background: rgba(154, 165, 160, 0.55); border-radius: 999px; border: 1px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(154, 165, 160, 0.55); }
 
 :focus { outline: none; }

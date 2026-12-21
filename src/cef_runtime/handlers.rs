@@ -327,13 +327,13 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
   style.textContent =
     'html { scrollbar-width: none !important; }' +
     'html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }' +
-    '*::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }' +
+    '*::-webkit-scrollbar { width: 7px; height: 7px; background: transparent; }' +
     '*::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }' +
     '*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }' +
     '*::-webkit-scrollbar-thumb { background: rgba(150,150,160,0.55); border-radius: 999px;' +
-    ' border: 2px solid transparent; background-clip: padding-box; min-height: 40px; }' +
+    ' border: 1px solid transparent; background-clip: padding-box; min-height: 40px; }' +
     '*::-webkit-scrollbar-thumb:hover { background: rgba(170,170,180,0.8);' +
-    ' border: 2px solid transparent; background-clip: padding-box; }';
+    ' border: 1px solid transparent; background-clip: padding-box; }';
   (document.head || document.documentElement).appendChild(style);
   let thumb = null, hideTimer = null;
   const ensureThumb = () => {
@@ -342,7 +342,7 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
     if (!thumb && document.documentElement) {
       thumb = document.createElement('div');
       thumb.id = 'vesper-float-thumb';
-      thumb.style.cssText = 'position:fixed;top:0;right:4px;width:9px;border-radius:999px;' +
+      thumb.style.cssText = 'position:fixed;top:0;right:3px;width:6px;border-radius:999px;' +
         'background:rgba(150,150,160,0.65);pointer-events:none;z-index:2147483646;' +
         'opacity:0;transition:opacity 0.18s ease;';
       document.documentElement.appendChild(thumb);
