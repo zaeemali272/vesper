@@ -79,7 +79,7 @@ body[data-role="settings"] .topbar,
 body[data-role="settings"] .drawer { display: none !important; }
 body[data-role="settings"] .settings-page { display: block; }
 body[data-role="drawer"] { background: var(--bg); }
-body[data-role="drawer"] .app { padding: 6px; }
+body[data-role="drawer"] .app { padding: 0; }
 
 /* ---------- shared controls ---------- */
 .icon-btn {
@@ -513,8 +513,8 @@ body[data-layout="vertical"] .horiz-only { display: none !important; }
 /* ---------- drawer (floating overlay panel) ---------- */
 .drawer {
   background: var(--bg);
-  border: 1px solid var(--border-strong, var(--border));
-  border-radius: 12px;
+  border: 0;
+  border-radius: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1178,3 +1178,15 @@ body[data-role="sidebar"] .browser-menu { top: 44px; right: auto; left: 10px; }
 .browser-menu button:hover { background: var(--surface-hover); }
 .browser-menu .menu-hint { color: var(--muted); font-size: 11px; }
 .browser-menu .menu-sep { height: 1px; background: var(--border); margin: 5px 4px; }
+
+body[data-role="popup"] { background: transparent; }
+body[data-role="popup"] #sidebar, body[data-role="popup"] #topbar,
+body[data-role="popup"] #drawer, body[data-role="popup"] #settings-page,
+body[data-role="popup"] #newtab-page { display: none !important; }
+body[data-role="popup"] .browser-menu {
+  position: static; width: 100%; box-sizing: border-box; max-height: 100vh; overflow-y: auto;
+}
+.popup-suggest {
+  position: static; width: 100%; box-sizing: border-box;
+  max-height: 100vh; overflow-y: auto;
+}

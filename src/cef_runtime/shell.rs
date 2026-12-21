@@ -40,6 +40,11 @@ pub(crate) struct Shell {
     /// opening it cannot expand the collapsed rail or top bar.
     pub drawer_view: BrowserView,
     pub drawer_overlay: Option<OverlayController>,
+    /// Floating popup overlay (?role=popup): three-dot menu and
+    /// address-bar suggestions float over the page, never resizing it.
+    pub popup_view: BrowserView,
+    pub popup_overlay: Option<OverlayController>,
+    pub popup_kind: String,
     /// Invisible 5px edge overlays that catch hover when auto-hide has
     /// hidden the sidebar/topbar completely (0px — no squished strip).
     pub hover_sidebar_overlay: Option<OverlayController>,

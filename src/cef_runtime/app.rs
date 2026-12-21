@@ -62,7 +62,8 @@ wrap_window_delegate! {
     struct VesperWindowDelegate {
         topbar_view: BrowserView,
         chrome_view: BrowserView,
-        drawer_view: BrowserView,
+        // (drawer, popup) floating overlay views
+        overlay_panels: (BrowserView, BrowserView),
         // (hover strips: sidebar/topbar edge)
         overlay_views: (BrowserView, BrowserView),
         initial_view: Option<BrowserView>,
@@ -96,10 +97,16 @@ wrap_window_delegate! {
             // Floating drawer overlay: overlaps page content, docked
             // CUSTOM so we position it ourselves (layout::position_drawer).
             // Starts hidden; DrawerExpand toggles visibility only.
-            let mut drawer_v: View = (&self.drawer_view).into();
+            let mut drawer_v: View = (&self.overlay_panels.0).into();
             let drawer_overlay =
                 window.add_overlay_view(Some(&mut drawer_v), DockingMode::CUSTOM, 1);
             if let Some(overlay) = &drawer_overlay {
+                overlay.set_visible(0);
+            }
+            let mut popup_v: View = (&self.overlay_panels.1).into();
+            let popup_overlay =
+                window.add_overlay_view(Some(&mut popup_v), DockingMode::CUSTOM, 1);
+            if let Some(overlay) = &popup_overlay {
                 overlay.set_visible(0);
             }
             // Invisible edge hover targets for auto-hide (see layout.rs).
@@ -127,8 +134,11 @@ wrap_window_delegate! {
                 content_panel,
                 topbar_view: self.topbar_view.clone(),
                 chrome_view: self.chrome_view.clone(),
-                drawer_view: self.drawer_view.clone(),
+                drawer_view: self.overlay_panels.0.clone(),
                 drawer_overlay,
+                popup_view: self.overlay_panels.1.clone(),
+                popup_overlay,
+                popup_kind: String::new(),
                 hover_sidebar_overlay,
                 hover_topbar_overlay,
                 corner_buttons,
@@ -276,15 +286,19 @@ wrap_browser_process_handler! {
             let mut topbar_client = VesperClient::new(String::new(), String::new());
             let mut chrome_client = VesperClient::new(String::new(), String::new());
             let mut drawer_client = VesperClient::new(String::new(), String::new());
+            let mut popup_client = VesperClient::new(String::new(), String::new());
             let topbar_url =
                 CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=topbar").as_str());
             let chrome_url =
                 CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=sidebar").as_str());
             let drawer_url =
                 CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=drawer").as_str());
+            let popup_url =
+                CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=popup").as_str());
             let mut topbar_delegate = TopbarDelegate::new();
             let mut sidebar_delegate = SidebarDelegate::new();
             let mut drawer_delegate = DrawerDelegate::new();
+            let mut popup_delegate = DrawerDelegate::new();
 
             let topbar_view = browser_view_create(
                 Some(&mut topbar_client),
@@ -309,6 +323,14 @@ wrap_browser_process_handler! {
                 None,
                 None,
                 Some(&mut drawer_delegate),
+            );
+            let popup_view = browser_view_create(
+                Some(&mut popup_client),
+                Some(&popup_url),
+                Some(&settings),
+                None,
+                None,
+                Some(&mut popup_delegate),
             );
 
             // Transparent edge hover strips for auto-hide reveal.
@@ -392,19 +414,21 @@ wrap_browser_process_handler! {
                 Some(topbar_view),
                 Some(chrome_view),
                 Some(drawer_view),
+                Some(popup_view),
                 Some(hover_sidebar_view),
                 Some(hover_topbar_view),
             ) = (
                 topbar_view,
                 chrome_view,
                 drawer_view,
+                popup_view,
                 hover_sidebar_view,
                 hover_topbar_view,
             ) {
                 let mut delegate = VesperWindowDelegate::new(
                     topbar_view,
                     chrome_view,
-                    drawer_view,
+                    (drawer_view, popup_view),
                     (hover_sidebar_view, hover_topbar_view),
                     initial_view,
                     initial_context,

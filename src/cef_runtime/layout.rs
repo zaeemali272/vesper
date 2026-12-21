@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use cef::rc::Rc as _;
 use cef::{
     AlphaType, AxisAlignment, BoxLayoutSettings, BrowserViewDelegate, Button, ButtonDelegate,
-    ButtonState, CefString, ColorType, HorizontalAlignment, Image, ImplBoxLayout,
-    ImplBrowserViewDelegate, ImplButton, ImplButtonDelegate, ImplImage, ImplLabelButton,
-    ImplOverlayController, ImplPanel, ImplView, ImplViewDelegate, Insets, LabelButton, Rect,
-    RuntimeStyle, Size, View, WrapBrowserViewDelegate, WrapButtonDelegate, image_create,
-    label_button_create, wrap_browser_view_delegate, wrap_button_delegate,
+    ButtonState, CefString, ColorType, HorizontalAlignment, Image, ImplBoxLayout, ImplBrowser,
+    ImplBrowserView, ImplBrowserViewDelegate, ImplButton, ImplButtonDelegate, ImplFrame, ImplImage,
+    ImplLabelButton, ImplOverlayController, ImplPanel, ImplView, ImplViewDelegate, Insets,
+    LabelButton, Rect, RuntimeStyle, Size, View, WrapBrowserViewDelegate, WrapButtonDelegate,
+    image_create, label_button_create, wrap_browser_view_delegate, wrap_button_delegate,
 };
 
 use super::shell::Shell;
@@ -178,6 +178,9 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
     if shell.drawer_open {
         position_drawer(shell);
     }
+    if !shell.popup_kind.is_empty() {
+        position_popup(shell);
+    }
     position_hover_strips(shell, top_h, side_w);
     position_corners(shell, top_h, side_w, borderless);
 
@@ -208,6 +211,48 @@ pub(crate) fn position_drawer(shell: &Shell) {
         width,
         height,
     }));
+}
+
+/// Floating popup (menu / suggestions) over the page, below the top bar.
+pub(crate) fn position_popup(shell: &Shell) {
+    let Some(overlay) = &shell.popup_overlay else {
+        return;
+    };
+    let (top_h, side_w, _pad) = compute_sizes(shell);
+    let win = shell.window.bounds();
+    let (x, width, height) = if shell.popup_kind == "menu" {
+        ((win.width - 248).max(8), 238, 510)
+    } else {
+        let x = side_w + 108;
+        (x, (win.width - x - 60).clamp(280, 980), 372)
+    };
+    overlay.set_bounds(Some(&Rect {
+        x,
+        y: top_h + 6,
+        width,
+        height: height.min((win.height - top_h - 16).max(160)),
+    }));
+}
+
+pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
+    if open {
+        shell.popup_kind = kind.to_string();
+        position_popup(shell);
+        if let Some(overlay) = &shell.popup_overlay {
+            overlay.set_visible(1);
+        }
+        if let Some(frame) = shell.popup_view.browser().and_then(|b| b.main_frame()) {
+            frame.load_url(Some(&CefString::from(
+                format!(
+                    "http://127.0.0.1:{}/?role=popup&panel={kind}",
+                    super::CHROME_PORT
+                )
+                .as_str(),
+            )));
+        }
+    } else if let Some(overlay) = &shell.popup_overlay {
+        overlay.set_visible(0);
+    }
 }
 
 /// Edge hover targets for auto-hide: when a bar is completely hidden,

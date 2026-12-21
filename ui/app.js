@@ -9,7 +9,7 @@
 const LAYOUT_MODES = ["vertical", "horizontal", "hybrid", "collapsed"];
 const queryParams = new URLSearchParams(window.location.search);
 const roleParam = queryParams.get("role");
-const role = ["topbar", "drawer", "hover", "settings", "corner", "newtab"].includes(roleParam) ? roleParam : "sidebar";
+const role = ["topbar", "drawer", "hover", "settings", "corner", "newtab", "popup"].includes(roleParam) ? roleParam : "sidebar";
 if (role === "hover") {
   // Invisible edge strip: touching it reveals the auto-hidden bar.
   document.documentElement.style.background = "transparent";
@@ -1581,15 +1581,25 @@ function attachSuggestions(prefix) {
   form.appendChild(box);
   let items = [];
   let active = -1;
-  const expandTopbar = (h) => {
-    if (role === "topbar") post("/api/suggest-expand", { height: h });
+  const floating = role === "topbar";
+  let popupOpen = false;
+  const syncPopup = () => {
+    if (!floating) return;
+    post("/api/suggest-query", { query: input.value, active });
+    if (!popupOpen) {
+      popupOpen = true;
+      post("/api/popup", { kind: "suggest", open: true });
+    }
   };
   const close = () => {
     box.classList.add("hidden");
     box.textContent = "";
     items = [];
     active = -1;
-    expandTopbar(0);
+    if (floating && popupOpen) {
+      popupOpen = false;
+      post("/api/popup", { kind: "suggest", open: false });
+    }
   };
   const choose = (item) => {
     close();
@@ -1630,20 +1640,25 @@ function attachSuggestions(prefix) {
       btn.addEventListener("mousedown", (e) => { e.preventDefault(); choose(item); });
       box.appendChild(btn);
     });
-    box.classList.remove("hidden");
-    expandTopbar(box.offsetHeight + 12);
+    if (floating) {
+      box.classList.add("hidden");
+      syncPopup();
+    } else {
+      box.classList.remove("hidden");
+    }
   };
   const move = (delta) => {
     if (!items.length) return;
     active = (active + delta + items.length) % items.length;
     [...box.children].forEach((node, i) =>
       node.classList.toggle("active", i === active));
+    syncPopup();
   };
   input.addEventListener("input", render);
   input.addEventListener("focus", render);
   input.addEventListener("blur", () => setTimeout(close, 120));
   input.addEventListener("keydown", (e) => {
-    if (box.classList.contains("hidden")) return;
+    if (!items.length) return;
     if (e.key === "ArrowDown") { e.preventDefault(); move(1); }
     else if (e.key === "ArrowUp") { e.preventDefault(); move(-1); }
     else if (e.key === "Enter" && active >= 0) {
@@ -1709,9 +1724,9 @@ if (role === "newtab") {
 /* Three-dot browser menu: everything in one place. */
 const browserMenu = el("browser-menu");
 function closeBrowserMenu() {
+  if (role === "popup") post("/api/popup", { kind: "menu", open: false });
   if (!browserMenu || browserMenu.classList.contains("hidden")) return;
   browserMenu.classList.add("hidden");
-  if (role === "topbar") post("/api/suggest-expand", { height: 0 });
 }
 function toggleBrowserMenu() {
   if (!browserMenu.classList.contains("hidden")) { closeBrowserMenu(); return; }
@@ -1757,15 +1772,82 @@ function toggleBrowserMenu() {
     browserMenu.appendChild(btn);
   }
   browserMenu.classList.remove("hidden");
+}
+function openBrowserMenu() {
   if (role === "topbar") {
-    post("/api/suggest-expand", { height: browserMenu.offsetHeight + 16 });
+    post("/api/popup", { kind: "menu", open: true });
+  } else {
+    toggleBrowserMenu();
   }
 }
 el("menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggleBrowserMenu(); });
-el("topbar-menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggleBrowserMenu(); });
+el("topbar-menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); openBrowserMenu(); });
 document.addEventListener("click", (e) => {
   if (!browserMenu.contains(e.target)) closeBrowserMenu();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeBrowserMenu();
 });
+
+/* Floating popup overlay: menu + suggestions over the page. */
+if (role === "popup") {
+  const panel = queryParams.get("panel") === "menu" ? "menu" : "suggest";
+  document.body.dataset.popup = panel;
+  if (panel === "menu") {
+    toggleBrowserMenu();
+  } else {
+    const box = document.createElement("div");
+    box.className = "suggest-box popup-suggest";
+    document.body.appendChild(box);
+    let lastSig = "";
+    const renderPopupSuggest = async () => {
+      try {
+        const res = await api("/api/stats");
+        const data = await res.json();
+        const query = data.suggest_query || "";
+        const activeIdx = data.suggest_active || 0;
+        const sig = `${query}|${activeIdx}|${state.history.length}|${state.bookmarks.length}`;
+        if (sig === lastSig) return;
+        lastSig = sig;
+        const matches = suggestionMatches(query);
+        box.textContent = "";
+        if (!query.trim() || !matches.length) return;
+        const items = [{
+          title: query.trim(),
+          url: normalizeUrl(query),
+          kind: /\s/.test(query.trim()) || !query.includes(".") ? "Search" : "Go",
+        }, ...matches];
+        items.forEach((item, i) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "suggest-item" + (i === activeIdx ? " active" : "");
+          btn.appendChild(faviconNode(item.url, item.title));
+          const meta = document.createElement("span");
+          meta.className = "suggest-meta";
+          const title = document.createElement("span");
+          title.className = "suggest-title";
+          title.textContent = item.title;
+          const url = document.createElement("span");
+          url.className = "suggest-url";
+          url.textContent = item.url;
+          meta.append(title, url);
+          const kind = document.createElement("span");
+          kind.className = "suggest-kind";
+          kind.textContent = item.kind;
+          btn.append(meta, kind);
+          btn.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            post("/api/popup", { kind: "suggest", open: false });
+            navigate(item.url);
+          });
+          box.appendChild(btn);
+        });
+      } catch { /* core offline */ }
+    };
+    setInterval(renderPopupSuggest, 150);
+    renderPopupSuggest();
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") post("/api/popup", { kind: panel, open: false });
+  });
+}

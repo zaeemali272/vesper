@@ -42,6 +42,8 @@ pub static FIND_RESULT: Mutex<(i32, i32)> = Mutex::new((0, 0));
 pub static ZOOM_PERCENT: AtomicUsize = AtomicUsize::new(100);
 /// Pending site permission prompt: (origin, human label).
 pub static PENDING_PERMISSION: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Address-bar suggestion query + active index, shared with popup overlay.
+pub static SUGGEST_QUERY: Mutex<(String, i32)> = Mutex::new((String::new(), 0));
 
 pub fn host_of(url: &str) -> String {
     url.split("://")
@@ -141,6 +143,10 @@ pub enum UiCommand {
     },
     PermissionDecision {
         allow: bool,
+    },
+    Popup {
+        kind: String,
+        open: bool,
     },
     NavAction(String),
     Zoom(f64),
@@ -296,6 +302,8 @@ struct StatsResponse {
     find_ordinal: i32,
     zoom_percent: usize,
     pending_permission: Option<(String, String)>,
+    suggest_query: String,
+    suggest_active: i32,
 }
 
 #[derive(Deserialize)]
@@ -608,6 +616,11 @@ pub fn dispatch_request(
                 find_ordinal: FIND_RESULT.lock().map(|f| f.1).unwrap_or(0),
                 zoom_percent: ZOOM_PERCENT.load(Ordering::Relaxed),
                 pending_permission: PENDING_PERMISSION.lock().ok().and_then(|p| p.clone()),
+                suggest_query: SUGGEST_QUERY
+                    .lock()
+                    .map(|q| q.0.clone())
+                    .unwrap_or_default(),
+                suggest_active: SUGGEST_QUERY.lock().map(|q| q.1).unwrap_or(0),
             };
             json_ok(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()))
         }
@@ -856,6 +869,39 @@ pub fn dispatch_request(
                     height: req.height.clamp(0, 420),
                 },
             );
+            json_ok("{}".into())
+        }
+        ("POST", "/api/popup") => {
+            #[derive(Deserialize)]
+            struct PopupRequest {
+                kind: String,
+                open: bool,
+            }
+            let Ok(req) = serde_json::from_str::<PopupRequest>(body) else {
+                return bad_request();
+            };
+            send_cmd(
+                ctx,
+                UiCommand::Popup {
+                    kind: req.kind,
+                    open: req.open,
+                },
+            );
+            json_ok("{}".into())
+        }
+        ("POST", "/api/suggest-query") => {
+            #[derive(Deserialize)]
+            struct QueryRequest {
+                query: String,
+                #[serde(default)]
+                active: i32,
+            }
+            let Ok(req) = serde_json::from_str::<QueryRequest>(body) else {
+                return bad_request();
+            };
+            if let Ok(mut slot) = SUGGEST_QUERY.lock() {
+                *slot = (req.query, req.active);
+            }
             json_ok("{}".into())
         }
         ("POST", "/api/permission") => {

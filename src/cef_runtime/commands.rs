@@ -264,6 +264,12 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                 apply_layout(shell);
             }
         }
+        UiCommand::Popup { kind, open } => {
+            super::layout::set_popup_visible(shell, kind, *open);
+            if !open {
+                shell.popup_kind.clear();
+            }
+        }
         UiCommand::PermissionDecision { allow } => {
             super::handlers::resolve_permission(*allow);
         }
