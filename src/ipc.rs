@@ -42,6 +42,46 @@ pub static FIND_RESULT: Mutex<(i32, i32)> = Mutex::new((0, 0));
 pub static ZOOM_PERCENT: AtomicUsize = AtomicUsize::new(100);
 /// Pending site permission prompt: (origin, human label).
 pub static PENDING_PERMISSION: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Remembered site permission decisions: "origin|label" -> allow.
+pub static PERMISSION_DECISIONS: Mutex<std::collections::HashMap<String, bool>> =
+    Mutex::new(std::collections::HashMap::new());
+pub static PERMISSIONS_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn load_permission_decisions(data_dir: &std::path::Path) {
+    let file = data_dir.join("site-permissions.json");
+    if let Ok(text) = std::fs::read_to_string(&file)
+        && let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, bool>>(&text)
+        && let Ok(mut slot) = PERMISSION_DECISIONS.lock()
+    {
+        *slot = map;
+    }
+    if let Ok(mut slot) = PERMISSIONS_FILE.lock() {
+        *slot = Some(file);
+    }
+}
+
+pub fn remember_permission(origin: &str, label: &str, allow: bool) {
+    let snapshot = {
+        let Ok(mut slot) = PERMISSION_DECISIONS.lock() else {
+            return;
+        };
+        slot.insert(format!("{origin}|{label}"), allow);
+        slot.clone()
+    };
+    if let Ok(slot) = PERMISSIONS_FILE.lock()
+        && let Some(file) = slot.as_ref()
+        && let Ok(text) = serde_json::to_string_pretty(&snapshot)
+    {
+        let _ = std::fs::write(file, text);
+    }
+}
+
+pub fn permission_decision(origin: &str, label: &str) -> Option<bool> {
+    PERMISSION_DECISIONS
+        .lock()
+        .ok()
+        .and_then(|slot| slot.get(&format!("{origin}|{label}")).copied())
+}
 /// Address-bar suggestion query + active index, shared with popup overlay.
 pub static SUGGEST_QUERY: Mutex<(String, i32)> = Mutex::new((String::new(), 0));
 
@@ -194,6 +234,8 @@ pub enum LiveEvent {
     /// Keyboard shortcut that mutates tab state: close, cycle-next,
     /// cycle-prev, reopen, new-tab, index-0..8, toggle-split, toggle-collapsed.
     Shortcut(String),
+    /// Web Store page asked to install into Vesper (vesper:// scheme).
+    InstallExtension(String),
 }
 
 static LIVE_TX: Mutex<Option<mpsc::Sender<LiveEvent>>> = Mutex::new(None);
@@ -234,6 +276,7 @@ impl AppContext {
         if let Ok(mut list) = ADBLOCK_ALLOWLIST.lock() {
             *list = state.adblock_allowlist.clone();
         }
+        load_permission_decisions(&data_dir);
         Self {
             privacy,
             theme,
@@ -915,8 +958,12 @@ pub fn dispatch_request(
             }
             let req =
                 serde_json::from_str::<PermRequest>(body).unwrap_or(PermRequest { allow: false });
-            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
-                *pending = None;
+            let pending = PENDING_PERMISSION
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some((origin, label)) = pending {
+                remember_permission(&origin, &label, req.allow);
             }
             send_cmd(ctx, UiCommand::PermissionDecision { allow: req.allow });
             json_ok("{}".into())
@@ -1375,6 +1422,12 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
             };
             ctx.bump();
             send_cmd(ctx, command);
+        }
+        LiveEvent::InstallExtension(id) => {
+            let data_dir = ctx.data_dir.clone();
+            std::thread::spawn(move || {
+                let _ = extensions::install_extension(&data_dir, &id);
+            });
         }
         LiveEvent::Shortcut(action) => {
             let mut commands: Vec<UiCommand> = Vec::new();

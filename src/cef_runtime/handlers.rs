@@ -31,8 +31,8 @@ use directories::UserDirs;
 
 use crate::ipc::{
     ADBLOCK_ENABLED, BLOCKED_COUNT, DOWNLOADS, DownloadEntry, FIND_RESULT, HTTPS_ONLY_ENABLED,
-    LiveEvent, PENDING_PERMISSION, STRIP_PARAMS_ENABLED, send_live_event, shared_privacy,
-    site_allowlisted,
+    LiveEvent, PENDING_PERMISSION, STRIP_PARAMS_ENABLED, permission_decision, send_live_event,
+    shared_privacy, site_allowlisted,
 };
 use crate::privacy::sanitize_with;
 
@@ -313,6 +313,28 @@ wrap_request_handler! {
     struct VesperRequestHandler;
 
     impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            // vesper://install-extension/<id> from the Web Store banner:
+            // install into Vesper itself, never hand off to Chromium.
+            if let Some(req) = request {
+                let url = CefString::from(&req.url()).to_string();
+                if let Some(id) = url.strip_prefix("vesper://install-extension/") {
+                    let id = id.trim_matches('/').to_string();
+                    if id.len() == 32 {
+                        send_live_event(LiveEvent::InstallExtension(id));
+                    }
+                    return 1;
+                }
+            }
+            0
+        }
         fn resource_request_handler(
             &self,
             _browser: Option<&mut Browser>,
@@ -396,8 +418,43 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
   window.addEventListener('resize', () => updateThumb(false), { passive: true });
 })();"#;
 
+const WEBSTORE_JS: &str = r#"(() => {
+  if (window.__vesperWebStore) return;
+  const m = location.pathname.match(/\/detail\/[^/]+\/([a-p]{32})/);
+  if (!m) return;
+  window.__vesperWebStore = true;
+  const id = m[1];
+  const bar = document.createElement('div');
+  bar.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:2147483647;' +
+    'background:#10151a;color:#f2f5f3;border:1px solid rgba(255,255,255,0.16);border-radius:14px;' +
+    'padding:12px 16px;display:flex;gap:14px;align-items:center;font:14px system-ui;box-shadow:0 12px 40px rgba(0,0,0,0.45)';
+  const label = document.createElement('span');
+  label.textContent = 'Install this extension in Vesper';
+  const btn = document.createElement('button');
+  btn.textContent = 'Install in Vesper';
+  btn.style.cssText = 'background:#8fd0a8;color:#0c0f10;border:0;border-radius:9px;padding:8px 14px;font-weight:600;cursor:pointer';
+  btn.onclick = () => { btn.textContent = 'Installing... restart Vesper to activate'; location.href = 'vesper://install-extension/' + id; };
+  const close = document.createElement('button');
+  close.textContent = 'Dismiss';
+  close.style.cssText = 'background:transparent;color:#9aa7a0;border:0;cursor:pointer';
+  close.onclick = () => bar.remove();
+  bar.append(label, btn, close);
+  document.body.appendChild(bar);
+  // Stop the store's own install button handing off to system Chromium.
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest('button');
+    if (t && /add to chrome|install/i.test(t.textContent || '') && t !== btn) {
+      e.preventDefault(); e.stopPropagation();
+      location.href = 'vesper://install-extension/' + id;
+    }
+  }, true);
+})();"#;
+
 fn inject_page_styles(frame: &Frame, url: &str) {
     frame.execute_java_script(Some(&CefString::from(FLOAT_THUMB_JS)), None, 0);
+    if url.contains("chromewebstore.google.com") || url.contains("chrome.google.com/webstore") {
+        frame.execute_java_script(Some(&CefString::from(WEBSTORE_JS)), None, 0);
+    }
     if !ADBLOCK_ENABLED.load(Ordering::Relaxed) || site_allowlisted(url) {
         return;
     }
@@ -632,11 +689,16 @@ wrap_permission_handler! {
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else { return 0 };
             let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            let label = permission_label(requested_permissions);
+            if let Some(allow) = permission_decision(&origin, &label) {
+                callback.cont(if allow { requested_permissions } else { 0 });
+                return 1;
+            }
             if let Ok(mut slot) = PENDING_CALLBACK.lock() {
                 *slot = Some(PendingCallback::Media(callback.clone(), requested_permissions));
             }
             if let Ok(mut pending) = PENDING_PERMISSION.lock() {
-                *pending = Some((origin, permission_label(requested_permissions)));
+                *pending = Some((origin, label));
             }
             1
         }
@@ -655,7 +717,7 @@ wrap_permission_handler! {
                 *slot = Some(PendingCallback::Prompt(callback.clone()));
             }
             if let Ok(mut pending) = PENDING_PERMISSION.lock() {
-                *pending = Some((origin, permission_label(requested_permissions)));
+                *pending = Some((origin, label));
             }
             1
         }
