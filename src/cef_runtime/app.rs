@@ -246,29 +246,14 @@ wrap_browser_process_handler! {
     }
 }
 
-/// Same profile path the shell uses; duplicated here because the initial
-/// view is created before the shell exists. CEF returns the same context
-/// for the same cache_path, and the shell caches its own handle later.
+/// Same profile path the shell uses; duplicated call avoided by sharing
+/// `shell::workspace_profile_path`. CEF returns the same context for the
+/// same cache_path, and the shell caches its own handle later.
 fn create_workspace_context(
     data_dir: &std::path::Path,
     workspace_id: &str,
 ) -> Option<cef::RequestContext> {
-    let safe: String = workspace_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = if safe.is_empty() {
-        "default".into()
-    } else {
-        safe
-    };
-    let cache_path = data_dir.join("cef_cache").join("profiles").join(&safe);
+    let cache_path = shell::workspace_profile_path(data_dir, workspace_id);
     let _ = std::fs::create_dir_all(&cache_path);
     let settings = cef::RequestContextSettings {
         cache_path: CefString::from(cache_path.to_string_lossy().as_ref()),

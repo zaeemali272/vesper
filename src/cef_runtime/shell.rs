@@ -82,6 +82,29 @@ pub(crate) fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
     guard.as_mut().map(f)
 }
 
+/// Direct-child profile directory under `<data_dir>/cef_cache` (as CEF's
+/// Chrome runtime requires for `RequestContextSettings.cache_path` under
+/// `Settings.root_cache_path`). Prefixed with `space-` so a workspace id can
+/// never collide with Chromium's own subdirectories (`Default`, etc.).
+pub(crate) fn workspace_profile_path(data_dir: &std::path::Path, workspace_id: &str) -> PathBuf {
+    let safe: String = workspace_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = if safe.is_empty() {
+        "default".into()
+    } else {
+        safe
+    };
+    data_dir.join("cef_cache").join(format!("space-{safe}"))
+}
+
 impl Shell {
     pub fn active_browser(&self) -> Option<cef::Browser> {
         let tab_id = self.active_tab.as_ref()?;
@@ -89,28 +112,13 @@ impl Shell {
     }
 
     /// Get or create the isolated RequestContext for a workspace.
-    /// Cache path: <data_dir>/cef_cache/profiles/<workspace_id>, which is
-    /// under Settings.root_cache_path as CEF requires.
+    /// Cache path: `<data_dir>/cef_cache/space-<workspace_id>`, a direct
+    /// child of `Settings.root_cache_path` as Chrome-runtime CEF requires.
     pub fn context_for(&mut self, workspace_id: &str) -> Option<RequestContext> {
         if let Some(ctx) = self.contexts.get(workspace_id) {
             return Some(ctx.clone());
         }
-        let safe: String = workspace_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let safe = if safe.is_empty() {
-            "default".into()
-        } else {
-            safe
-        };
-        let cache_path = self.data_dir.join("cef_cache").join("profiles").join(&safe);
+        let cache_path = workspace_profile_path(&self.data_dir, workspace_id);
         let _ = std::fs::create_dir_all(&cache_path);
         let settings = RequestContextSettings {
             cache_path: CefString::from(cache_path.to_string_lossy().as_ref()),
