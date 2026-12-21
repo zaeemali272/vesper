@@ -109,6 +109,9 @@ pub enum UiCommand {
     ClearData {
         cache: bool,
         cookies: bool,
+        /// Every workspace id, so sleeping spaces (profile on disk, no
+        /// live RequestContext yet) are cleared too.
+        workspaces: Vec<String>,
     },
 }
 
@@ -761,17 +764,19 @@ pub fn dispatch_request(
                 cache: true,
                 cookies: true,
             });
-            {
+            let workspaces = {
                 let mut state = ctx.state.lock().expect("state lock poisoned");
                 state.history.clear();
                 persist_session(ctx, &state);
-            }
+                state.workspaces.iter().map(|w| w.id.clone()).collect()
+            };
             ctx.bump();
             send_cmd(
                 ctx,
                 UiCommand::ClearData {
                     cache: req.cache,
                     cookies: req.cookies,
+                    workspaces,
                 },
             );
             json_ok(r#"{"cleared":true}"#.into())

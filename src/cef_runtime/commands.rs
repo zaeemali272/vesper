@@ -173,7 +173,11 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             let next = !shell.fullscreen;
             set_fullscreen(shell, next);
         }
-        UiCommand::ClearData { cache, cookies } => clear_data(shell, *cache, *cookies),
+        UiCommand::ClearData {
+            cache,
+            cookies,
+            workspaces,
+        } => clear_data(shell, *cache, *cookies, workspaces),
     });
 }
 
@@ -290,7 +294,17 @@ pub(crate) fn set_fullscreen(shell: &mut Shell, active: bool) {
     }
 }
 
-fn clear_data(shell: &Shell, cache: bool, cookies: bool) {
+fn clear_data(shell: &mut Shell, cache: bool, cookies: bool, workspaces: &[String]) {
+    // Materialize contexts for sleeping spaces whose profile already
+    // exists on disk, so their cookies/cache are cleared too. Spaces
+    // never opened have nothing to clear and get no profile created.
+    for workspace_id in workspaces {
+        if !shell.contexts.contains_key(workspace_id)
+            && super::shell::workspace_profile_path(&shell.data_dir, workspace_id).exists()
+        {
+            shell.context_for(workspace_id);
+        }
+    }
     // Never delete cache directories under a running CEF; use the APIs.
     if cookies && let Some(mgr) = cookie_manager_get_global_manager(None) {
         let _ = mgr.delete_cookies(None, None, None);
