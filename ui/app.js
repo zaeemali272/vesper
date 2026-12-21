@@ -1586,10 +1586,8 @@ function attachSuggestions(prefix) {
   const syncPopup = () => {
     if (!floating) return;
     post("/api/suggest-query", { query: input.value, active });
-    if (!popupOpen) {
-      popupOpen = true;
-      post("/api/popup", { kind: "suggest", open: true });
-    }
+    popupOpen = true;
+    post("/api/popup", { kind: "suggest", open: true, height: items.length * 54 + 12 });
   };
   const close = () => {
     box.classList.add("hidden");
@@ -1724,8 +1722,56 @@ if (role === "newtab") {
       wrap.appendChild(btn);
     }
   };
-  setInterval(renderShortcuts, 1500);
-  renderShortcuts();
+  const renderRecent = () => {
+    const wrap = el("newtab-recent");
+    wrap.textContent = "";
+    const seen = new Set();
+    const items = [];
+    for (const item of state.history) {
+      if (!item.url || item.url.includes("role=newtab") || seen.has(item.url)) continue;
+      seen.add(item.url);
+      items.push(item);
+      if (items.length >= 5) break;
+    }
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "newtab-empty";
+      empty.textContent = "Pages you visit will show up here.";
+      wrap.appendChild(empty);
+      return;
+    }
+    for (const item of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.appendChild(faviconNode(item.url, item.title));
+      const title = document.createElement("span");
+      title.className = "nt-title";
+      title.textContent = item.title || item.url;
+      const host = document.createElement("span");
+      host.className = "nt-host";
+      host.textContent = hostOf(item.url);
+      btn.append(title, host);
+      btn.addEventListener("click", () => navigate(item.url));
+      wrap.appendChild(btn);
+    }
+  };
+  const tickClock = () => {
+    const now = new Date();
+    el("newtab-clock").textContent = now.toLocaleTimeString([], {
+      hour: "numeric", minute: "2-digit",
+    });
+    el("newtab-date").textContent = now.toLocaleDateString([], {
+      weekday: "long", day: "numeric", month: "long", year: "numeric",
+    });
+    const h = now.getHours();
+    el("newtab-greeting").textContent =
+      h < 5 ? "Up late" : h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
+  };
+  tickClock();
+  setInterval(tickClock, 10000);
+  const renderAll = () => { renderShortcuts(); renderRecent(); };
+  setInterval(renderAll, 1500);
+  renderAll();
 }
 
 /* Three-dot browser menu: everything in one place. */

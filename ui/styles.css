@@ -79,7 +79,7 @@ body[data-role="settings"] .topbar,
 body[data-role="settings"] .drawer { display: none !important; }
 body[data-role="settings"] .settings-page { display: block; }
 body[data-role="drawer"] { background: transparent; }
-body[data-role="drawer"] .app { padding: 6px; background: transparent; }
+body[data-role="drawer"] .app { padding: 0; background: transparent; }
 
 /* ---------- shared controls ---------- */
 .icon-btn {
@@ -1195,4 +1195,30 @@ body[data-role="popup"] .browser-menu {
   background: var(--surface); border-radius: 14px;
 }
 
-.drawer, .browser-menu, .suggest-box { background-color: var(--surface); }
+.drawer, .browser-menu, .suggest-box { background-color: var(--surface); opacity: 1; }
+
+/* No selection/focus box in the address bar: blinking cursor is enough. */
+input { outline: none; }
+.url-form input::selection, .newtab-search input::selection {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: inherit;
+}
+.url-form:focus-within { box-shadow: none; }
+
+.newtab-inner { width: min(680px, 92vw); }
+.newtab-clock { font-size: 64px; font-weight: 650; letter-spacing: -0.03em; line-height: 1; color: var(--text); }
+.newtab-date { margin-top: 8px; color: var(--muted); font-size: 14px; }
+.newtab-greeting { margin: 18px 0 4px; font-size: 20px; font-weight: 600; color: var(--text); }
+.newtab-logo { font-size: 15px; font-weight: 600; letter-spacing: 0.22em; text-transform: uppercase; color: var(--muted); margin: 0 0 18px; }
+.newtab-section { margin-top: 34px; text-align: left; }
+.newtab-section h2 { font-size: 12px; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); margin: 0 0 12px; }
+.newtab-recent { display: flex; flex-direction: column; }
+.newtab-recent button {
+  display: flex; align-items: center; gap: 12px; padding: 9px 12px;
+  background: transparent; border: 0; border-radius: 10px; cursor: pointer;
+  color: var(--text); font: inherit; text-align: left; width: 100%;
+}
+.newtab-recent button:hover { background: var(--surface-hover); }
+.newtab-recent .nt-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.newtab-recent .nt-host { color: var(--muted); font-size: 12px; }
+.newtab-empty { color: var(--muted); font-size: 13px; padding: 4px 12px; }

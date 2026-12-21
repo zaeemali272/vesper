@@ -203,10 +203,10 @@ pub(crate) fn position_drawer(shell: &Shell) {
     let win = shell.window.bounds();
     // Bottom-anchored, popping up from the footer buttons, and always
     // clear of the sidebar/rail (never floating on top of it).
-    let x = if side_w > 0 { side_w + 8 } else { 8 };
-    let width = DRAWER_OVERLAY_W.min((win.width - x - 8).max(200));
-    let height = DRAWER_OVERLAY_H.min((win.height - 16).max(200));
-    let y = (win.height - height - 8).max(8);
+    let x = side_w;
+    let width = DRAWER_OVERLAY_W.min((win.width - x).max(200));
+    let height = DRAWER_OVERLAY_H.min(win.height.max(200));
+    let y = (win.height - height).max(0);
     overlay.set_bounds(Some(&Rect {
         x,
         y,
@@ -223,16 +223,21 @@ pub(crate) fn position_popup(shell: &Shell) {
     let (top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
     let (x, width, height) = if shell.popup_kind == "menu" {
-        ((win.width - 248).max(8), 238, 482)
+        ((win.width - 238).max(0), 238, 452)
     } else {
         let x = side_w + 108;
-        (x, (win.width - x - 60).clamp(280, 980), 372)
+        let h = if shell.popup_h > 0 {
+            shell.popup_h
+        } else {
+            120
+        };
+        (x, (win.width - x - 60).clamp(280, 980), h)
     };
     overlay.set_bounds(Some(&Rect {
         x,
-        y: top_h + 6,
+        y: top_h,
         width,
-        height: height.min((win.height - top_h - 16).max(160)),
+        height: height.min((win.height - top_h).max(80)),
     }));
 }
 

@@ -411,6 +411,13 @@
                   <tr><td>Zoom in / out / reset</td><td><kbd>Ctrl</kbd>+<kbd>=</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd></td></tr>
                   <tr><td>Fullscreen</td><td><kbd>F11</kbd></td></tr>
                   <tr><td>Close panel / find</td><td><kbd>Esc</kbd></td></tr>
+                  <tr><td>Bookmark page</td><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td></tr>
+                  <tr><td>History / Downloads</td><td><kbd>Ctrl</kbd>+<kbd>H</kbd> / <kbd>Ctrl</kbd>+<kbd>J</kbd></td></tr>
+                  <tr><td>Find next / previous</td><td><kbd>Ctrl</kbd>+<kbd>G</kbd> / <kbd>Shift</kbd>+<kbd>F3</kbd></td></tr>
+                  <tr><td>Print / Save page</td><td><kbd>Ctrl</kbd>+<kbd>P</kbd> / <kbd>Ctrl</kbd>+<kbd>S</kbd></td></tr>
+                  <tr><td>View source</td><td><kbd>Ctrl</kbd>+<kbd>U</kbd></td></tr>
+                  <tr><td>Developer tools</td><td><kbd>F12</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></td></tr>
+                  <tr><td>Quit</td><td><kbd>Ctrl</kbd>+<kbd>Q</kbd></td></tr>
                 </tbody>
               </table>
             </div>
@@ -429,11 +436,18 @@
       <!-- New tab page (?role=newtab) -->
       <main id="newtab-page" class="newtab-page" aria-label="New tab">
         <div class="newtab-inner">
-          <h1 class="newtab-logo">Vesper</h1>
+          <div class="newtab-logo">Vesper</div>
+          <div id="newtab-clock" class="newtab-clock"></div>
+          <div id="newtab-date" class="newtab-date"></div>
+          <div id="newtab-greeting" class="newtab-greeting"></div>
           <form id="newtab-search-form" class="newtab-search" autocomplete="off">
             <input id="newtab-search-input" type="text" placeholder="Search or enter address" autocomplete="off" spellcheck="false" aria-label="Search or enter address" autofocus />
           </form>
           <div id="newtab-shortcuts" class="newtab-shortcuts"></div>
+          <section class="newtab-section" aria-label="Continue browsing">
+            <h2>Continue browsing</h2>
+            <div id="newtab-recent" class="newtab-recent"></div>
+          </section>
         </div>
       </main>
 

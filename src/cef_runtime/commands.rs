@@ -37,12 +37,56 @@ wrap_task! {
         fn execute(&self) {
             with_shell(|shell| {
                 if shell.fullscreen != self.active {
-                    shell.fullscreen = self.active;
-                    apply_layout(shell);
+                    // Element fullscreen (double-click a player) must
+                    // take the whole screen, not just the window.
+                    set_fullscreen(shell, self.active);
                 }
             });
         }
     }
+}
+
+wrap_task! {
+    pub(crate) struct DestroyTabTask {
+        tab_id: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            // Take the browser out under the lock, close it after the
+            // lock is released: close_browser can fire callbacks that
+            // re-enter the shell, which deadlocked Ctrl+W.
+            let host = with_shell(|shell| shell.take_tab_browser(&self.tab_id)).flatten();
+            if let Some(host) = host {
+                host.close_browser(1);
+            }
+        }
+    }
+}
+
+pub(crate) fn post_destroy_tab(tab_id: String) {
+    let mut task = DestroyTabTask::new(tab_id);
+    let _ = post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    pub(crate) struct CloseOverlaysTask {}
+    impl Task {
+        fn execute(&self) {
+            with_shell(|shell| {
+                super::layout::set_popup_visible(shell, "", false);
+                shell.popup_kind.clear();
+                if shell.drawer_open {
+                    shell.drawer_open = false;
+                    set_drawer_visible(shell, false);
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn post_close_overlays() {
+    let mut task = CloseOverlaysTask::new();
+    let _ = post_task(ThreadId::UI, Some(&mut task));
 }
 
 pub(crate) fn post_sync_fullscreen(active: bool) {
@@ -183,7 +227,7 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             shell.show_tabs();
             apply_layout(shell);
             shell.focus_active_content();
-            shell.destroy_tab(tab_id);
+            post_destroy_tab(tab_id.clone());
         }
         UiCommand::SplitView { pair } => {
             shell.split = pair
@@ -266,7 +310,8 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                 apply_layout(shell);
             }
         }
-        UiCommand::Popup { kind, open } => {
+        UiCommand::Popup { kind, open, height } => {
+            shell.popup_h = *height;
             super::layout::set_popup_visible(shell, kind, *open);
             if !open {
                 shell.popup_kind.clear();
@@ -324,6 +369,52 @@ pub(crate) fn nav_action(shell: &Shell, action: &str) {
             _ => {}
         }
     }
+}
+
+pub(crate) fn find_step(shell: &mut Shell, forward: bool) {
+    if let Some(host) = shell.active_browser().and_then(|b| b.host()) {
+        host.find(None, if forward { 1 } else { 0 }, 0, 1);
+    }
+}
+
+pub(crate) fn print_active(shell: &mut Shell) {
+    if let Some(host) = shell.active_browser().and_then(|b| b.host()) {
+        host.print();
+    }
+}
+
+pub(crate) fn save_active(shell: &mut Shell) {
+    if let Some(browser) = shell.active_browser()
+        && let Some(frame) = browser.main_frame()
+    {
+        let url = CefString::from(&frame.url()).to_string();
+        if let Some(host) = browser.host() {
+            host.start_download(Some(&CefString::from(url.as_str())));
+        }
+    }
+}
+
+pub(crate) fn view_source_active(shell: &mut Shell) {
+    if let Some(browser) = shell.active_browser()
+        && let Some(frame) = browser.main_frame()
+    {
+        let url = CefString::from(&frame.url()).to_string();
+        if !url.starts_with("view-source:") {
+            frame.load_url(Some(&CefString::from(
+                format!("view-source:{url}").as_str(),
+            )));
+        }
+    }
+}
+
+pub(crate) fn devtools_active(shell: &mut Shell) {
+    if let Some(host) = shell.active_browser().and_then(|b| b.host()) {
+        host.show_dev_tools(None, None, None, None);
+    }
+}
+
+pub(crate) fn close_window(shell: &mut Shell) {
+    shell.window.close();
 }
 
 pub(crate) fn zoom_active(shell: &mut Shell, delta: f64) {

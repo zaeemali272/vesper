@@ -139,6 +139,7 @@ wrap_window_delegate! {
                 popup_view: self.overlay_panels.1.clone(),
                 popup_overlay,
                 popup_kind: String::new(),
+                popup_h: 0,
                 hover_sidebar_overlay,
                 hover_topbar_overlay,
                 corner_buttons,

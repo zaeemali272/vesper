@@ -147,6 +147,7 @@ pub enum UiCommand {
     Popup {
         kind: String,
         open: bool,
+        height: i32,
     },
     NavAction(String),
     Zoom(f64),
@@ -876,6 +877,8 @@ pub fn dispatch_request(
             struct PopupRequest {
                 kind: String,
                 open: bool,
+                #[serde(default)]
+                height: i32,
             }
             let Ok(req) = serde_json::from_str::<PopupRequest>(body) else {
                 return bad_request();
@@ -885,6 +888,7 @@ pub fn dispatch_request(
                 UiCommand::Popup {
                     kind: req.kind,
                     open: req.open,
+                    height: req.height.clamp(0, 640),
                 },
             );
             json_ok("{}".into())
@@ -1288,6 +1292,16 @@ fn spawn_filter_update(ctx: &AppContext) {
 }
 
 /// Apply a live event from CEF to core state and forward any UI commands.
+fn other_panel(action: &str) -> &'static str {
+    match action {
+        "open-history" => "history",
+        "open-downloads" => "downloads",
+        "open-extensions" => "extensions",
+        "open-bookmarks" => "bookmarks",
+        _ => "adblock",
+    }
+}
+
 fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
     match event {
         LiveEvent::LoadingChanged { tab_id, loading } => {
@@ -1410,6 +1424,19 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                             url: tab.url,
                         });
                         focus = true;
+                    }
+                    "bookmark" => {
+                        if let Some(tab) = state.active_tab().cloned() {
+                            state.toggle_bookmark(tab.url, tab.title);
+                        }
+                    }
+                    "open-history" | "open-downloads" | "open-extensions" | "open-bookmarks"
+                    | "open-adblock" => {
+                        let panel = other_panel(&action);
+                        commands.push(UiCommand::DrawerExpand {
+                            open: true,
+                            panel: panel.into(),
+                        });
                     }
                     "open-settings" => {
                         commands.push(UiCommand::DrawerExpand {

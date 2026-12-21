@@ -45,6 +45,7 @@ pub(crate) struct Shell {
     pub popup_view: BrowserView,
     pub popup_overlay: Option<OverlayController>,
     pub popup_kind: String,
+    pub popup_h: i32,
     /// Invisible 5px edge overlays that catch hover when auto-hide has
     /// hidden the sidebar/topbar completely (0px — no squished strip).
     pub hover_sidebar_overlay: Option<OverlayController>,
@@ -317,6 +318,33 @@ impl Shell {
     }
 
     /// Destroy a tab's view for real (close browser + drop the view).
+    /// Remove a tab and return its browser host for closing outside
+    /// the shell lock.
+    pub fn take_tab_browser(&mut self, tab_id: &str) -> Option<cef::BrowserHost> {
+        self.zoom.remove(tab_id);
+        if let Some((a, b)) = &self.split
+            && (a == tab_id || b == tab_id)
+        {
+            self.split = None;
+        }
+        self.shown.retain(|id| id != tab_id);
+        if let Some(tab) = self.tabs.get(tab_id)
+            && tab.attached
+        {
+            let mut view: View = (&tab.view).into();
+            self.content_panel.remove_child_view(Some(&mut view));
+        }
+        let host = self
+            .tabs
+            .remove(tab_id)
+            .and_then(|tab| tab.view.browser())
+            .and_then(|b| b.host());
+        if self.active_tab.as_deref() == Some(tab_id) {
+            self.active_tab = None;
+        }
+        host
+    }
+
     pub fn destroy_tab(&mut self, tab_id: &str) {
         self.zoom.remove(tab_id);
         if let Some((a, b)) = &self.split

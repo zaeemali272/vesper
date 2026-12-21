@@ -9,21 +9,23 @@ use cef::rc::Rc as _;
 use cef::{
     BeforeDownloadCallback, Browser, BrowserSettings, Callback, CefString, Client,
     ContextMenuHandler, ContextMenuMediaType, ContextMenuParams, DictionaryValue, DisplayHandler,
-    DownloadHandler, DownloadItem, DownloadItemCallback, Errorcode, EventFlags, FindHandler, Frame,
-    ImplBeforeDownloadCallback, ImplBrowser, ImplBrowserHost, ImplClient, ImplContextMenuHandler,
-    ImplContextMenuParams, ImplDisplayHandler, ImplDownloadHandler, ImplDownloadItem,
-    ImplFindHandler, ImplFrame, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler,
-    ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler, ImplPermissionPromptCallback,
-    ImplRequest, ImplRequestHandler, ImplResourceRequestHandler, KeyEvent, KeyEventType,
-    KeyboardHandler, LifeSpanHandler, LoadHandler, MediaAccessCallback, MenuId, MenuModel,
-    PermissionHandler, PermissionPromptCallback, PermissionRequestResult, Point, PopupFeatures,
-    Request, RequestHandler, ResourceRequestHandler, ResourceType, ReturnValue, TransitionType,
-    WindowInfo, WindowOpenDisposition, WrapClient, WrapContextMenuHandler, WrapDisplayHandler,
-    WrapDownloadHandler, WrapFindHandler, WrapKeyboardHandler, WrapLifeSpanHandler,
-    WrapLoadHandler, WrapPermissionHandler, WrapRequestHandler, WrapResourceRequestHandler,
-    wrap_client, wrap_context_menu_handler, wrap_display_handler, wrap_download_handler,
-    wrap_find_handler, wrap_keyboard_handler, wrap_life_span_handler, wrap_load_handler,
-    wrap_permission_handler, wrap_request_handler, wrap_resource_request_handler,
+    DownloadHandler, DownloadItem, DownloadItemCallback, Errorcode, EventFlags, FindHandler,
+    FocusHandler, Frame, ImplBeforeDownloadCallback, ImplBrowser, ImplBrowserHost, ImplClient,
+    ImplContextMenuHandler, ImplContextMenuParams, ImplDisplayHandler, ImplDownloadHandler,
+    ImplDownloadItem, ImplFindHandler, ImplFocusHandler, ImplFrame, ImplKeyboardHandler,
+    ImplLifeSpanHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel,
+    ImplPermissionHandler, ImplPermissionPromptCallback, ImplRequest, ImplRequestHandler,
+    ImplResourceRequestHandler, KeyEvent, KeyEventType, KeyboardHandler, LifeSpanHandler,
+    LoadHandler, MediaAccessCallback, MenuId, MenuModel, PermissionHandler,
+    PermissionPromptCallback, PermissionRequestResult, Point, PopupFeatures, Request,
+    RequestHandler, ResourceRequestHandler, ResourceType, ReturnValue, TransitionType, WindowInfo,
+    WindowOpenDisposition, WrapClient, WrapContextMenuHandler, WrapDisplayHandler,
+    WrapDownloadHandler, WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler,
+    WrapLifeSpanHandler, WrapLoadHandler, WrapPermissionHandler, WrapRequestHandler,
+    WrapResourceRequestHandler, wrap_client, wrap_context_menu_handler, wrap_display_handler,
+    wrap_download_handler, wrap_find_handler, wrap_focus_handler, wrap_keyboard_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_permission_handler, wrap_request_handler,
+    wrap_resource_request_handler,
 };
 use directories::UserDirs;
 
@@ -64,6 +66,9 @@ wrap_client! {
         }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(VesperRequestHandler::new())
+        }
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(VesperFocusHandler::new(self.tab_id.clone()))
         }
         fn find_handler(&self) -> Option<FindHandler> {
             Some(VesperFindHandler::new())
@@ -529,6 +534,24 @@ wrap_load_handler! {
     }
 }
 
+// ---------------------------------------------------------------- focus
+
+wrap_focus_handler! {
+    struct VesperFocusHandler {
+        tab_id: String,
+    }
+
+    impl FocusHandler {
+        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+            // Clicking page content closes floating menu/suggestions/
+            // drawer (outside-click). Chrome views have empty tab_id.
+            if !self.tab_id.is_empty() {
+                commands::post_close_overlays();
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- find
 
 wrap_find_handler! {
@@ -845,6 +868,68 @@ wrap_keyboard_handler! {
             }
             if ctrl && key == 0x42 {
                 return shortcut("toggle-collapsed"); // Ctrl+B
+            }
+            if ctrl && key == 0x4E {
+                return shortcut("new-tab"); // Ctrl+N / Ctrl+Shift+N
+            }
+            if ctrl && key == 0x44 {
+                return shortcut("bookmark"); // Ctrl+D
+            }
+            if ctrl && key == 0x48 {
+                return shortcut("open-history"); // Ctrl+H
+            }
+            if ctrl && key == 0x4A && !shift {
+                return shortcut("open-downloads"); // Ctrl+J
+            }
+            if ctrl && key == 0x21 {
+                return shortcut("cycle-prev"); // Ctrl+PgUp
+            }
+            if ctrl && key == 0x22 {
+                return shortcut("cycle-next"); // Ctrl+PgDn
+            }
+            if (ctrl && (key == 0x45 || key == 0x4B)) || (alt && key == 0x44) {
+                with_shell(commands::focus_search_bar); // Ctrl+E/K, Alt+D
+                return 1;
+            }
+            if ctrl && key == 0x47 {
+                // Ctrl+G find next, Ctrl+Shift+G find previous
+                with_shell(|s| commands::find_step(s, !shift));
+                return 1;
+            }
+            if key == 0x72 {
+                // F3 / Shift+F3
+                with_shell(|s| commands::find_step(s, !shift));
+                return 1;
+            }
+            if ctrl && key == 0x50 {
+                with_shell(commands::print_active); // Ctrl+P
+                return 1;
+            }
+            if ctrl && key == 0x53 {
+                with_shell(commands::save_active); // Ctrl+S
+                return 1;
+            }
+            if ctrl && key == 0x55 {
+                with_shell(commands::view_source_active); // Ctrl+U
+                return 1;
+            }
+            if (ctrl && shift && (key == 0x49 || key == 0x4A)) || key == 0x7B {
+                with_shell(commands::devtools_active); // Ctrl+Shift+I/J, F12
+                return 1;
+            }
+            if ctrl && shift && key == 0x57 {
+                with_shell(commands::close_window); // Ctrl+Shift+W
+                return 1;
+            }
+            if ctrl && key == 0x51 {
+                with_shell(commands::close_window); // Ctrl+Q
+                return 1;
+            }
+            if alt && key == 0x24 {
+                return shortcut("new-tab"); // Alt+Home
+            }
+            if key == 0x1B {
+                commands::post_close_overlays();
             }
             if ctrl && key == 0xDC {
                 return shortcut("toggle-split"); // Ctrl+\
