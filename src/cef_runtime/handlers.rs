@@ -315,11 +315,26 @@ wrap_request_handler! {
 
 // ---------------------------------------------------------------- load / cosmetic
 
-/// Floating scrollbar thumb only — no frame overlay, no global scrollbar
-/// hiding (both cost paint time and can contribute to tearing).
+/// Zen/Firefox scrollbar: native Chromium scrollbar hidden on the main
+/// scroller, replaced by a thin floating rounded thumb that fades out;
+/// inner scroll containers get thin rounded thumbs, transparent tracks,
+/// no buttons — never the thick grey Chromium bar.
 const FLOAT_THUMB_JS: &str = r#"(() => {
   if (window.__vesperFloatThumbInit) return;
   window.__vesperFloatThumbInit = true;
+  const style = document.createElement('style');
+  style.id = 'vesper-scrollbar';
+  style.textContent =
+    'html { scrollbar-width: none !important; }' +
+    'html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }' +
+    '*::-webkit-scrollbar { width: 8px; height: 8px; background: transparent; }' +
+    '*::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }' +
+    '*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }' +
+    '*::-webkit-scrollbar-thumb { background: rgba(150,150,160,0.45); border-radius: 999px;' +
+    ' border: 2px solid transparent; background-clip: padding-box; }' +
+    '*::-webkit-scrollbar-thumb:hover { background: rgba(150,150,160,0.7);' +
+    ' border: 2px solid transparent; background-clip: padding-box; }';
+  (document.head || document.documentElement).appendChild(style);
   let thumb = null, hideTimer = null;
   const ensureThumb = () => {
     if (thumb && thumb.isConnected) return thumb;
@@ -327,8 +342,8 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
     if (!thumb && document.documentElement) {
       thumb = document.createElement('div');
       thumb.id = 'vesper-float-thumb';
-      thumb.style.cssText = 'position:fixed;top:0;right:4px;width:6px;border-radius:999px;' +
-        'background:rgba(128,128,140,0.45);pointer-events:none;z-index:2147483646;' +
+      thumb.style.cssText = 'position:fixed;top:0;right:3px;width:7px;border-radius:999px;' +
+        'background:rgba(150,150,160,0.5);pointer-events:none;z-index:2147483646;' +
         'opacity:0;transition:opacity 0.18s ease;';
       document.documentElement.appendChild(thumb);
     }
