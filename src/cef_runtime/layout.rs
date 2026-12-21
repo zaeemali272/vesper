@@ -222,7 +222,10 @@ pub(crate) fn position_popup(shell: &Shell) {
     };
     let (top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
-    let (x, width, height) = if shell.popup_kind == "menu" {
+    let (x, width, height) = if shell.popup_kind == "tabsearch" {
+        let width = 560.min(win.width - 32).max(300);
+        ((win.width - width) / 2, width, 440)
+    } else if shell.popup_kind == "menu" {
         ((win.width - 238).max(0), 238, 452)
     } else {
         let x = side_w + 108;
@@ -235,7 +238,11 @@ pub(crate) fn position_popup(shell: &Shell) {
     };
     overlay.set_bounds(Some(&Rect {
         x,
-        y: top_h,
+        y: if shell.popup_kind == "tabsearch" {
+            top_h + 24
+        } else {
+            top_h
+        },
         width,
         height: height.min((win.height - top_h).max(80)),
     }));

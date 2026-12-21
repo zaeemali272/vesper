@@ -941,7 +941,10 @@ wrap_keyboard_handler! {
                 return shortcut("toggle-collapsed"); // Ctrl+B
             }
             if ctrl && key == 0x4E {
-                return shortcut("new-tab"); // Ctrl+N / Ctrl+Shift+N
+                return shortcut(if shift { "private-tab" } else { "new-tab" });
+            }
+            if ctrl && shift && key == 0x41 {
+                return shortcut("tab-search"); // Ctrl+Shift+A
             }
             if ctrl && key == 0x44 {
                 return shortcut("bookmark"); // Ctrl+D

@@ -242,7 +242,19 @@ impl BrowserState {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let Ok(json) = serde_json::to_string_pretty(self) else {
+        // Private tabs never touch disk.
+        let mut snapshot = self.clone();
+        for ws in &mut snapshot.workspaces {
+            ws.tabs.retain(|t| !t.id.starts_with("privtab"));
+            if ws
+                .active_tab_id
+                .as_ref()
+                .is_some_and(|id| id.starts_with("privtab"))
+            {
+                ws.active_tab_id = ws.tabs.last().map(|t| t.id.clone());
+            }
+        }
+        let Ok(json) = serde_json::to_string_pretty(&snapshot) else {
             return;
         };
         let tmp = path.with_extension("json.tmp");
@@ -283,6 +295,23 @@ impl BrowserState {
         id
     }
 
+    pub fn create_private_tab(&mut self, url: String) -> Tab {
+        let ws_id = self.active_workspace_id.clone();
+        let id = self.next_id("privtab");
+        let tab = Tab {
+            id: id.clone(),
+            title: "Private Tab".into(),
+            url,
+            pinned: false,
+            sleeping: false,
+        };
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            ws.tabs.push(tab.clone());
+            ws.active_tab_id = Some(id);
+        }
+        tab
+    }
+
     pub fn create_tab(&mut self, url: String, title: String) -> Tab {
         let ws_id = self.active_workspace_id.clone();
         self.create_tab_in(&ws_id, url, title)
@@ -315,7 +344,7 @@ impl BrowserState {
         let ws = self.workspaces.iter_mut().find(|w| w.id == ws_id)?;
         let pos = ws.tabs.iter().position(|t| t.id == tab_id)?;
         let removed = ws.tabs.remove(pos);
-        if !removed.url.starts_with("about:") {
+        if !removed.url.starts_with("about:") && !removed.id.starts_with("privtab") {
             self.closed_tabs.insert(
                 0,
                 ClosedTab {

@@ -1222,3 +1222,21 @@ input { outline: none; }
 .newtab-recent .nt-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
 .newtab-recent .nt-host { color: var(--muted); font-size: 12px; }
 .newtab-empty { color: var(--muted); font-size: 13px; padding: 4px 12px; }
+
+.tabsearch-box {
+  position: fixed; inset: 0; box-sizing: border-box;
+  background: var(--surface); border: 1px solid var(--border-strong, var(--border));
+  border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+}
+.tabsearch-box input {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px; font: inherit; outline: none;
+}
+.tabsearch-list { overflow-y: auto; display: flex; flex-direction: column; }
+.tabsearch-item {
+  display: flex; align-items: center; gap: 12px; padding: 9px 12px;
+  background: transparent; border: 0; border-radius: 10px; cursor: pointer;
+  color: var(--text); font: inherit; text-align: left; width: 100%;
+}
+.tabsearch-item:hover, .tabsearch-item.active { background: var(--surface-hover); }
+.suggest-box, .browser-menu, .drawer { border-radius: 16px; overflow: hidden; }

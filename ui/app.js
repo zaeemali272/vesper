@@ -1587,7 +1587,7 @@ function attachSuggestions(prefix) {
     if (!floating) return;
     post("/api/suggest-query", { query: input.value, active });
     popupOpen = true;
-    post("/api/popup", { kind: "suggest", open: true, height: items.length * 54 + 12 });
+    post("/api/popup", { kind: "suggest", open: true, height: items.length * 68 + 12 });
   };
   const close = () => {
     box.classList.add("hidden");
@@ -1785,6 +1785,8 @@ function toggleBrowserMenu() {
   if (!browserMenu.classList.contains("hidden")) { closeBrowserMenu(); return; }
   const items = [
     ["New tab", "Ctrl+T", () => newTab()],
+    ["New private tab", "Ctrl+Shift+N", () => post("/api/shortcut", { action: "private-tab" })],
+    ["Search tabs", "Ctrl+Shift+A", () => post("/api/popup", { kind: "tabsearch", open: true, height: 440 })],
     ["Bookmarks", "", () => openDrawer("bookmarks")],
     ["History", "", () => openDrawer("history")],
     ["Downloads", "", () => openDrawer("downloads")],
@@ -1843,6 +1845,66 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* Floating popup overlay: menu + suggestions over the page. */
+if (role === "popup" && queryParams.get("panel") === "tabsearch") {
+  const box = document.createElement("div");
+  box.className = "tabsearch-box";
+  const input = document.createElement("input");
+  input.placeholder = "Search tabs";
+  input.setAttribute("aria-label", "Search tabs");
+  const list = document.createElement("div");
+  list.className = "tabsearch-list";
+  box.append(input, list);
+  document.body.appendChild(box);
+  let activeIdx = 0;
+  const allTabs = () => (state.workspaces[0]?.tabs || []);
+  const renderList = () => {
+    const q = input.value.trim().toLowerCase();
+    const tabs = allTabs().filter((t) =>
+      !q || (t.title || "").toLowerCase().includes(q) || (t.url || "").toLowerCase().includes(q));
+    activeIdx = Math.min(activeIdx, Math.max(0, tabs.length - 1));
+    list.textContent = "";
+    tabs.forEach((tab, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tabsearch-item" + (i === activeIdx ? " active" : "");
+      btn.appendChild(faviconNode(tab.url, tab.title));
+      const title = document.createElement("span");
+      title.className = "nt-title";
+      title.textContent = tab.title || tab.url;
+      const host = document.createElement("span");
+      host.className = "nt-host";
+      host.textContent = hostOf(tab.url);
+      btn.append(title, host);
+      btn.addEventListener("click", () => {
+        activateTab(tab.id);
+        post("/api/popup", { kind: "tabsearch", open: false });
+      });
+      list.appendChild(btn);
+    });
+    if (!tabs.length) {
+      const empty = document.createElement("div");
+      empty.className = "newtab-empty";
+      empty.textContent = "No matching tabs.";
+      list.appendChild(empty);
+    }
+    return tabs;
+  };
+  input.addEventListener("input", () => { activeIdx = 0; renderList(); });
+  input.addEventListener("keydown", (e) => {
+    const tabs = renderList();
+    if (e.key === "ArrowDown") { e.preventDefault(); activeIdx = Math.min(activeIdx + 1, tabs.length - 1); renderList(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); activeIdx = Math.max(activeIdx - 1, 0); renderList(); }
+    else if (e.key === "Enter" && tabs[activeIdx]) {
+      activateTab(tabs[activeIdx].id);
+      post("/api/popup", { kind: "tabsearch", open: false });
+    } else if (e.key === "Escape") {
+      post("/api/popup", { kind: "tabsearch", open: false });
+    }
+  });
+  setInterval(renderList, 800);
+  renderList();
+  setTimeout(() => input.focus(), 60);
+}
 if (role === "popup") {
   const panel = queryParams.get("panel") === "menu" ? "menu" : "suggest";
   document.body.dataset.popup = panel;

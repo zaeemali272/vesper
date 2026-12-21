@@ -172,7 +172,17 @@ impl Shell {
             background_color: self.frame_bg,
             ..Default::default()
         };
-        let mut context = self.context_for(workspace_id);
+        let mut context = if tab_id.starts_with("privtab") {
+            // Private tab: in-memory profile, nothing persisted.
+            let settings = RequestContextSettings {
+                cache_path: CefString::from(""),
+                persist_session_cookies: 0,
+                ..Default::default()
+            };
+            request_context_create_context(Some(&settings), None)
+        } else {
+            self.context_for(workspace_id)
+        };
         let mut delegate = ContentDelegate::new();
         let bv = browser_view_create(
             Some(&mut client),

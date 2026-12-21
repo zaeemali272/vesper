@@ -952,6 +952,16 @@ pub fn dispatch_request(
             }
             json_ok("{}".into())
         }
+        ("POST", "/api/shortcut") => {
+            #[derive(Deserialize)]
+            struct ShortcutRequest {
+                action: String,
+            }
+            if let Ok(req) = serde_json::from_str::<ShortcutRequest>(body) {
+                apply_live_event(ctx, LiveEvent::Shortcut(req.action));
+            }
+            json_ok("{}".into())
+        }
         ("POST", "/api/permission") => {
             #[derive(Deserialize)]
             struct PermRequest {
@@ -1372,7 +1382,9 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                     .map(|t| t.title.clone())
                     .unwrap_or_default();
                 state.update_tab_live(&tab_id, Some(&url), None);
-                state.record_history(&url, &title);
+                if !tab_id.starts_with("privtab") {
+                    state.record_history(&url, &title);
+                }
                 persist_session(ctx, &state);
                 state.active_tab().map(|t| t.id == tab_id).unwrap_or(false)
             };
@@ -1390,7 +1402,9 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                     .and_then(|ws| ws.tabs.iter().find(|t| t.id == tab_id))
                     .map(|t| t.url.clone())
                     .unwrap_or_default();
-                state.record_history(&url, &title);
+                if !tab_id.starts_with("privtab") {
+                    state.record_history(&url, &title);
+                }
                 persist_session(ctx, &state);
                 (
                     url,
@@ -1478,6 +1492,23 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                             url: tab.url,
                         });
                         focus = true;
+                    }
+                    "private-tab" => {
+                        let tab =
+                            state.create_private_tab("http://127.0.0.1:7879/?role=newtab".into());
+                        commands.push(UiCommand::OpenTab {
+                            tab_id: tab.id,
+                            workspace_id: state.active_workspace_id.clone(),
+                            url: tab.url,
+                        });
+                        focus = true;
+                    }
+                    "tab-search" => {
+                        commands.push(UiCommand::Popup {
+                            kind: "tabsearch".into(),
+                            open: true,
+                            height: 440,
+                        });
                     }
                     "bookmark" => {
                         if let Some(tab) = state.active_tab().cloned() {
