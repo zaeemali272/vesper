@@ -146,11 +146,13 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
         layout.set_flex_for_view(Some(&mut content_v2), 1);
     }
     if let Some(layout) = content_layout {
-        for id in &shell.shown.clone() {
-            if let Some(tab) = shell.tabs.get(id) {
-                let mut view: View = (&tab.view).into();
-                layout.set_flex_for_view(Some(&mut view), 1);
-            }
+        // Shown tabs share the content area; hidden (background) tabs
+        // stay attached but invisible with flex 0 so they take no space
+        // while their pages keep running.
+        for (id, tab) in &shell.tabs {
+            let mut view: View = (&tab.view).into();
+            let flex = if shell.shown.contains(id) { 1 } else { 0 };
+            layout.set_flex_for_view(Some(&mut view), flex);
         }
     }
 

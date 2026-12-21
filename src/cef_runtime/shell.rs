@@ -20,6 +20,13 @@ use super::layout::ContentDelegate;
 pub(crate) struct TabView {
     pub view: BrowserView,
     pub workspace_id: String,
+    /// Whether the view has been added to the content panel. Views are
+    /// NEVER removed from the panel while the tab lives: detaching a
+    /// BrowserView (plus was_hidden) destroys/pauses the page in CEF, so
+    /// switching back used to reload the tab from scratch and background
+    /// tabs stopped working. Inactive tabs stay attached but invisible,
+    /// exactly like Chrome's tab strip.
+    pub attached: bool,
 }
 
 pub(crate) struct Shell {
@@ -28,9 +35,10 @@ pub(crate) struct Shell {
     pub content_panel: Panel,
     pub topbar_view: BrowserView,
     pub chrome_view: BrowserView,
-    /// Live tab views by tab_id. Inactive views are detached from the
-    /// content panel and was_hidden(1), but kept alive so per-tab
-    /// history/scroll/form state survives switching.
+    /// Live tab views by tab_id. Inactive views stay attached to the
+    /// content panel but invisible, so per-tab history/scroll/form/
+    /// media state survives switching and background tabs keep running
+    /// (loading, audio, timers) like a real browser.
     pub tabs: HashMap<String, TabView>,
     /// Tab ids currently attached to the content panel, in order
     /// (1 normally, 2 in split view).
@@ -167,11 +175,17 @@ impl Shell {
         }
         match self.create_tab_view(tab_id, workspace_id, url) {
             Some(view) => {
+                // Attach immediately (invisible until show_tabs) so the
+                // page starts loading in the background right away.
+                let mut v: View = (&view).into();
+                v.set_visible(0);
+                self.content_panel.add_child_view(Some(&mut v));
                 self.tabs.insert(
                     tab_id.to_string(),
                     TabView {
                         view,
                         workspace_id: workspace_id.to_string(),
+                        attached: true,
                     },
                 );
                 true
@@ -180,9 +194,13 @@ impl Shell {
         }
     }
 
-    /// Attach the visible tab view(s) to the content panel: the split pair
-    /// side by side, otherwise just the active tab. Detached views get
-    /// was_hidden(1) so CEF stops painting/compositing them.
+    /// Show the visible tab view(s): the split pair side by side,
+    /// otherwise just the active tab. Every live tab view stays attached
+    /// to the content panel; inactive ones are only made invisible.
+    /// We deliberately never call was_hidden(1): that tells the page it
+    /// is hidden (Page Visibility), pausing video/search/timers and
+    /// killing background work. An invisible-but-attached view keeps
+    /// running like a background Chrome tab.
     pub fn show_tabs(&mut self) {
         let visible: Vec<String> = match &self.split {
             Some((a, b)) if self.tabs.contains_key(a) && self.tabs.contains_key(b) => {
@@ -206,27 +224,44 @@ impl Shell {
             },
         };
 
-        if visible != self.shown {
-            for id in &self.shown {
-                if let Some(tab) = self.tabs.get(id) {
-                    let mut view: View = (&tab.view).into();
-                    self.content_panel.remove_child_view(Some(&mut view));
-                    if let Some(host) = tab.view.browser().and_then(|b| b.host()) {
-                        host.was_hidden(1);
-                    }
-                }
+        // Attach any view created before the shell existed (startup tab).
+        let unattached: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|(_, t)| !t.attached)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in unattached {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                let mut view: View = (&tab.view).into();
+                view.set_visible(0);
+                self.content_panel.add_child_view(Some(&mut view));
+                tab.attached = true;
             }
-            for id in &visible {
-                if let Some(tab) = self.tabs.get(id) {
-                    let mut view: View = (&tab.view).into();
-                    self.content_panel.add_child_view(Some(&mut view));
-                    if let Some(host) = tab.view.browser().and_then(|b| b.host()) {
-                        host.was_hidden(0);
-                    }
-                }
-            }
-            self.shown = visible;
         }
+
+        // Visible tabs first, in order (split: left, right), then toggle
+        // visibility. Reordering keeps views attached; removing and
+        // re-adding would destroy the page.
+        for (index, id) in visible.iter().enumerate() {
+            if let Some(tab) = self.tabs.get(id) {
+                let mut view: View = (&tab.view).into();
+                self.content_panel
+                    .reorder_child_view(Some(&mut view), index as i32);
+            }
+        }
+        let all_ids: Vec<String> = self.tabs.keys().cloned().collect();
+        for id in &all_ids {
+            if let Some(tab) = self.tabs.get(id) {
+                let view: View = (&tab.view).into();
+                let is_visible = visible.contains(id);
+                view.set_visible(if is_visible { 1 } else { 0 });
+                if is_visible && let Some(host) = tab.view.browser().and_then(|b| b.host()) {
+                    host.was_hidden(0);
+                }
+            }
+        }
+        self.shown = visible;
 
         // Per-tab zoom, applied on every show (browser may have been
         // created after the zoom level was stored).
@@ -252,12 +287,12 @@ impl Shell {
         {
             self.split = None;
         }
-        if self.shown.iter().any(|id| id == tab_id) {
-            if let Some(tab) = self.tabs.get(tab_id) {
-                let mut view: View = (&tab.view).into();
-                self.content_panel.remove_child_view(Some(&mut view));
-            }
-            self.shown.retain(|id| id != tab_id);
+        self.shown.retain(|id| id != tab_id);
+        if let Some(tab) = self.tabs.get(tab_id)
+            && tab.attached
+        {
+            let mut view: View = (&tab.view).into();
+            self.content_panel.remove_child_view(Some(&mut view));
         }
         if let Some(tab) = self.tabs.remove(tab_id)
             && let Some(host) = tab.view.browser().and_then(|b| b.host())

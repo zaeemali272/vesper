@@ -127,6 +127,7 @@ wrap_window_delegate! {
                     TabView {
                         view: view.clone(),
                         workspace_id: workspace_id.clone(),
+                        attached: false,
                     },
                 );
                 shell.active_tab = Some(tab_id.clone());
@@ -293,6 +294,27 @@ wrap_app! {
                 Some(&CefString::from("ozone-platform-hint")),
                 Some(&CefString::from("auto")),
             );
+            // Unpacked extensions: every folder with a manifest.json in
+            // <data_dir>/extensions is loaded at startup. CEF has no
+            // Chrome Web Store install flow (no extension API in cef-rs),
+            // so one-click store installs cannot work in any CEF browser;
+            // unpacked loading is the supported route.
+            let ext_dir = self.initial.data_dir.join("extensions");
+            if let Ok(entries) = std::fs::read_dir(&ext_dir) {
+                let mut paths: Vec<String> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|path| path.join("manifest.json").exists())
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect();
+                paths.sort();
+                if !paths.is_empty() {
+                    cmd.append_switch_with_value(
+                        Some(&CefString::from("load-extension")),
+                        Some(&CefString::from(paths.join(",").as_str())),
+                    );
+                }
+            }
             if std::env::var_os("VESPER_SW_RENDER").is_some() {
                 cmd.append_switch(Some(&CefString::from("disable-gpu")));
                 cmd.append_switch(Some(&CefString::from("disable-gpu-compositing")));

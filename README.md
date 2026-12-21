@@ -11,9 +11,14 @@ filtering. Rust core, HTML/CSS/JS chrome.
   with auto-hide (sidebar / top bar / all / zen) and hover reveal
 - Spaces (workspaces) with **isolated profiles**: each space gets its own
   CEF `RequestContext`, so cookies/storage/cache never leak between spaces
-- Real multi-tab: one BrowserView per tab, inactive tabs detached and
-  hidden (history/scroll/form state preserved), restored tabs sleep until
-  first activation; split view side by side
+- Real multi-tab: one BrowserView per tab, inactive tabs stay attached
+  but invisible so history/scroll/form/media state is preserved and
+  background tabs keep running (loading, audio, timers) like Chrome;
+  restored tabs sleep until first activation; split view side by side
+- Extensions: unpacked extensions load from `<data_dir>/extensions/`
+  (drop a folder containing `manifest.json` there and restart). Chrome
+  Web Store one-click installs are not possible in CEF — it has no Web
+  Store install flow — so unpacked loading is the supported route
 - Privacy: EasyList + EasyPrivacy + uBlock filters via `adblock-rust`
   (network blocking + cosmetic element hiding), HTTPS upgrade (localhost
   and LAN exempt), tracking-parameter stripping on navigations, zero
