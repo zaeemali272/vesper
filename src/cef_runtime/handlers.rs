@@ -327,7 +327,6 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
   style.textContent =
     'html { scrollbar-width: none !important; }' +
     'html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }' +
-    '* { scrollbar-width: thin; scrollbar-color: rgba(150,150,160,0.55) transparent; }' +
     '*::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }' +
     '*::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }' +
     '*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }' +
