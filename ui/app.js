@@ -371,7 +371,11 @@ async function syncStats() {
         el("permission-text").textContent =
           `${pending[0]} wants to use your ${pending[1]}`;
         banner.classList.remove("hidden");
+        if (role === "topbar") post("/api/suggest-expand", { height: 64 });
       } else {
+        if (!banner.classList.contains("hidden") && role === "topbar") {
+          post("/api/suggest-expand", { height: 0 });
+        }
         banner.classList.add("hidden");
       }
     }
