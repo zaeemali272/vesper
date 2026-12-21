@@ -1967,3 +1967,14 @@ if (role === "popup") {
     if (e.key === "Escape") post("/api/popup", { kind: panel, open: false });
   });
 }
+
+document.querySelectorAll("[data-qa]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const action = btn.dataset.qa;
+    if (action === "tab-search") {
+      post("/api/popup", { kind: "tabsearch", open: true, height: 440 });
+    } else {
+      post("/api/shortcut", { action });
+    }
+  });
+});

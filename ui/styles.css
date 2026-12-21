@@ -518,7 +518,6 @@ body[data-layout="vertical"] .horiz-only { display: none !important; }
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
 }
 body[data-role="drawer"] .drawer {
   flex: 1;
@@ -1240,3 +1239,8 @@ input { outline: none; }
 }
 .tabsearch-item:hover, .tabsearch-item.active { background: var(--surface-hover); }
 .suggest-box, .browser-menu, .drawer { border-radius: 16px; overflow: hidden; }
+
+.browser-menu, .suggest-box, .tabsearch-box { box-shadow: none; }
+.drawer-body { gap: 12px; padding: 14px; }
+.drawer-tabs { padding: 8px 8px 0; gap: 3px; }
+.settings-group { gap: 7px; }
