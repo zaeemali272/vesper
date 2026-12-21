@@ -4,8 +4,9 @@
 use cef::rc::Rc as _;
 use cef::{
     CefString, ImplBrowser, ImplBrowserHost, ImplBrowserView, ImplCookieManager, ImplFrame,
-    ImplRequestContext, ImplTask, ImplView, ImplWindow, Rect, Task, ThreadId, View, WrapTask,
-    cookie_manager_get_global_manager, post_task, request_context_get_global_context, wrap_task,
+    ImplPanel, ImplRequestContext, ImplTask, ImplView, ImplWindow, Rect, Task, ThreadId, View,
+    WrapTask, cookie_manager_get_global_manager, post_task, request_context_get_global_context,
+    wrap_task,
 };
 
 use crate::ipc::UiCommand;
@@ -70,6 +71,46 @@ wrap_task! {
 
 pub(crate) fn post_relayout() {
     let mut task = RelayoutTask::new();
+    let _ = post_task(ThreadId::UI, Some(&mut task));
+}
+
+// Runs one UI-loop turn after window creation: maximize + force-load
+// the restored tab. Doing both synchronously in on_window_created was
+// unreliable on Hyprland (window stayed floating 1400x860, tab blank)
+// because the browser/frame and window state were not settled yet.
+wrap_task! {
+    pub(crate) struct StartupTask {
+        tab_id: String,
+        url: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            with_shell(|shell| {
+                shell.window.maximize();
+                apply_layout(shell);
+                shell.window.layout();
+                if !self.url.is_empty()
+                    && let Some(frame) = shell
+                        .tabs
+                        .get(&self.tab_id)
+                        .and_then(|t| t.view.browser())
+                        .and_then(|b| b.main_frame())
+                {
+                    frame.load_url(Some(&CefString::from(self.url.as_str())));
+                }
+                for tab in shell.tabs.values() {
+                    if let Some(host) = tab.view.browser().and_then(|b| b.host()) {
+                        host.was_resized();
+                    }
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn post_startup(tab_id: String, url: String) {
+    let mut task = StartupTask::new(tab_id, url);
     let _ = post_task(ThreadId::UI, Some(&mut task));
 }
 

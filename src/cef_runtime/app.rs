@@ -7,13 +7,12 @@ use std::sync::{Arc, mpsc};
 use cef::rc::Rc as _;
 use cef::{
     App, BrowserProcessHandler, BrowserSettings, BrowserView, CefString, CommandLine, DockingMode,
-    ImplApp, ImplBrowser, ImplBrowserProcessHandler, ImplBrowserView, ImplCommandLine, ImplFrame,
-    ImplOverlayController, ImplPanel, ImplPanelDelegate, ImplViewDelegate, ImplWindow,
-    ImplWindowDelegate, Rect, Settings, ThreadId, View, Window, WindowDelegate, WrapApp,
-    WrapBrowserProcessHandler, WrapWindowDelegate, args::Args, browser_view_create,
-    execute_process, initialize, panel_create, post_task, quit_message_loop, run_message_loop,
-    shutdown, window_create_top_level, wrap_app, wrap_browser_process_handler,
-    wrap_window_delegate,
+    ImplApp, ImplBrowserProcessHandler, ImplCommandLine, ImplOverlayController, ImplPanel,
+    ImplPanelDelegate, ImplViewDelegate, ImplWindow, ImplWindowDelegate, Rect, Settings, ThreadId,
+    View, Window, WindowDelegate, WrapApp, WrapBrowserProcessHandler, WrapWindowDelegate,
+    args::Args, browser_view_create, execute_process, initialize, panel_create, post_task,
+    quit_message_loop, run_message_loop, shutdown, window_create_top_level, wrap_app,
+    wrap_browser_process_handler, wrap_window_delegate,
 };
 use directories::ProjectDirs;
 
@@ -184,28 +183,16 @@ wrap_window_delegate! {
 
             window.set_title(Some(&CefString::from("Vesper")));
             window.show();
-            // Open maximized like a normal browser, not a floating popup.
             window.maximize();
-            // The restored active tab's view was created before the
-            // window existed and can stay unpainted (blank white) until
-            // a resize. Force layout + repaint now.
-            // Force the restored active tab to actually load now that
-            // the window exists (created pre-window, it can stay blank
-            // / transparent forever otherwise).
-            if let Some((tab_id, _, url)) = &self.initial.active_tab {
-                let (tab_id, url) = (tab_id.clone(), url.clone());
-                shell::with_shell(|shell| {
-                    shell.window.layout();
-                    if let Some(frame) = shell
-                        .tabs
-                        .get(&tab_id)
-                        .and_then(|t| t.view.browser())
-                        .and_then(|b| b.main_frame())
-                    {
-                        frame.load_url(Some(&CefString::from(url.as_str())));
-                    }
-                });
-            }
+            // Deferred startup: maximize + force-load restored tab once
+            // the UI loop turns (see commands::StartupTask).
+            let (tab_id, url) = self
+                .initial
+                .active_tab
+                .as_ref()
+                .map(|(id, _, url)| (id.clone(), url.clone()))
+                .unwrap_or_default();
+            commands::post_startup(tab_id, url);
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
