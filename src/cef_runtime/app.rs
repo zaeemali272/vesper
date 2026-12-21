@@ -184,14 +184,23 @@ wrap_window_delegate! {
             // The restored active tab's view was created before the
             // window existed and can stay unpainted (blank white) until
             // a resize. Force layout + repaint now.
-            shell::with_shell(|shell| {
-                shell.window.layout();
-                for tab in shell.tabs.values() {
-                    if let Some(host) = tab.view.browser().and_then(|b| b.host()) {
-                        host.was_resized();
+            // Force the restored active tab to actually load now that
+            // the window exists (created pre-window, it can stay blank
+            // / transparent forever otherwise).
+            if let Some((tab_id, _, url)) = &self.initial.active_tab {
+                let (tab_id, url) = (tab_id.clone(), url.clone());
+                shell::with_shell(|shell| {
+                    shell.window.layout();
+                    if let Some(frame) = shell
+                        .tabs
+                        .get(&tab_id)
+                        .and_then(|t| t.view.browser())
+                        .and_then(|b| b.main_frame())
+                    {
+                        frame.load_url(Some(&CefString::from(url.as_str())));
                     }
-                }
-            });
+                });
+            }
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
@@ -204,6 +213,7 @@ wrap_window_delegate! {
             // is held: only read the window, post any state sync.
             if let Some(win) = window {
                 commands::post_sync_fullscreen(win.is_fullscreen() != 0);
+                commands::post_relayout();
             }
         }
 

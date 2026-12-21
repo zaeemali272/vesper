@@ -49,6 +49,30 @@ pub(crate) fn post_sync_fullscreen(active: bool) {
     let _ = post_task(ThreadId::UI, Some(&mut task));
 }
 
+// Window resized/maximized: overlays (drawer, hover strips, corner
+// masks) are positioned from window bounds, so relayout on change.
+wrap_task! {
+    pub(crate) struct RelayoutTask {}
+
+    impl Task {
+        fn execute(&self) {
+            with_shell(|shell| {
+                apply_layout(shell);
+                for tab in shell.tabs.values() {
+                    if let Some(host) = tab.view.browser().and_then(|b| b.host()) {
+                        host.was_resized();
+                    }
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn post_relayout() {
+    let mut task = RelayoutTask::new();
+    let _ = post_task(ThreadId::UI, Some(&mut task));
+}
+
 fn load_in_tab(shell: &mut Shell, tab_id: &str, url: &str) {
     if let Some(browser) = shell.tabs.get(tab_id).and_then(|t| t.view.browser())
         && let Some(frame) = browser.main_frame()

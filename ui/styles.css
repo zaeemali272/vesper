@@ -1056,8 +1056,9 @@ body:not(.loading) .entry-list .skeleton-row { display: block; }
 
 /* Corner masks: frame-colour radial gradient cutting each content
    corner into a 14px radius, anti-aliased edge. */
+body[data-role="corner"] { background: transparent !important; }
 .corner-mask { position: fixed; inset: 0; pointer-events: none; }
-.corner-tl { background: radial-gradient(circle at bottom right, transparent 13px, var(--bg) 14px); }
-.corner-tr { background: radial-gradient(circle at bottom left, transparent 13px, var(--bg) 14px); }
-.corner-bl { background: radial-gradient(circle at top right, transparent 13px, var(--bg) 14px); }
-.corner-br { background: radial-gradient(circle at top left, transparent 13px, var(--bg) 14px); }
+.corner-tl { background: radial-gradient(circle 14px at bottom right, transparent 13px, var(--bg) 13.5px); }
+.corner-tr { background: radial-gradient(circle 14px at bottom left, transparent 13px, var(--bg) 13.5px); }
+.corner-bl { background: radial-gradient(circle 14px at top right, transparent 13px, var(--bg) 13.5px); }
+.corner-br { background: radial-gradient(circle 14px at top left, transparent 13px, var(--bg) 13.5px); }
