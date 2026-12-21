@@ -43,14 +43,16 @@ pub static ZOOM_PERCENT: AtomicUsize = AtomicUsize::new(100);
 /// Pending site permission prompt: (origin, human label).
 pub static PENDING_PERMISSION: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// Remembered site permission decisions: "origin|label" -> allow.
-pub static PERMISSION_DECISIONS: Mutex<std::collections::HashMap<String, bool>> =
-    Mutex::new(std::collections::HashMap::new());
+pub static PERMISSION_DECISIONS: Mutex<std::collections::std::collections::BTreeMap<String, bool>> =
+    Mutex::new(std::collections::BTreeMap::new());
 pub static PERMISSIONS_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn load_permission_decisions(data_dir: &std::path::Path) {
     let file = data_dir.join("site-permissions.json");
     if let Ok(text) = std::fs::read_to_string(&file)
-        && let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, bool>>(&text)
+        && let Ok(map) = serde_json::from_str::<
+            std::collections::std::collections::BTreeMap<String, bool>,
+        >(&text)
         && let Ok(mut slot) = PERMISSION_DECISIONS.lock()
     {
         *slot = map;
