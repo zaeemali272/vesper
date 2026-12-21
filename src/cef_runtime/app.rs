@@ -149,6 +149,7 @@ wrap_window_delegate! {
                 hover_topbar: false,
                 drawer_open: false,
                 reveal: false,
+                suggest_h: 0,
                 pip: false,
                 pip_saved_bounds: None,
                 fullscreen: false,

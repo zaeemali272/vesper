@@ -233,8 +233,15 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                 // URL. (Injecting JS was unreliable: the overlay
                 // browser may not exist until first shown, so every
                 // button opened Settings.)
-                let panel = if ["settings", "adblock", "bookmarks", "history", "downloads"]
-                    .contains(&panel.as_str())
+                let panel = if [
+                    "settings",
+                    "adblock",
+                    "bookmarks",
+                    "history",
+                    "downloads",
+                    "extensions",
+                ]
+                .contains(&panel.as_str())
                 {
                     panel.as_str()
                 } else {
@@ -249,6 +256,12 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                         .as_str(),
                     )));
                 }
+            }
+        }
+        UiCommand::SuggestExpand { height } => {
+            if shell.suggest_h != *height {
+                shell.suggest_h = *height;
+                apply_layout(shell);
             }
         }
         UiCommand::SetFrameBg(argb) => {

@@ -128,6 +128,11 @@ pub enum UiCommand {
         /// Which drawer panel to show: settings|bookmarks|history|downloads.
         panel: String,
     },
+    /// Grow the top bar view so the address-bar suggestions dropdown
+    /// fits (the view is only 46px tall; the dropdown would clip).
+    SuggestExpand {
+        height: i32,
+    },
     NavAction(String),
     Zoom(f64),
     Find {
@@ -820,6 +825,21 @@ pub fn dispatch_request(
                 send_cmd(ctx, UiCommand::FocusSearchBar);
             }
             json_ok(r#"{"ok":true}"#.into())
+        }
+        ("POST", "/api/suggest-expand") => {
+            #[derive(Deserialize)]
+            struct SuggestRequest {
+                height: i32,
+            }
+            let req = serde_json::from_str::<SuggestRequest>(body)
+                .unwrap_or(SuggestRequest { height: 0 });
+            send_cmd(
+                ctx,
+                UiCommand::SuggestExpand {
+                    height: req.height.clamp(0, 420),
+                },
+            );
+            json_ok("{}".into())
         }
         ("POST", "/api/nav-action") => {
             let Ok(req) = serde_json::from_str::<ActionRequest>(body) else {

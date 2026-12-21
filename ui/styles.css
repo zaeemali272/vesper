@@ -1094,3 +1094,24 @@ body[data-role="corner"] { background: transparent !important; }
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
   box-shadow: 0 0 0 2px var(--accent-tint);
 }
+
+/* Address-bar suggestions */
+.url-form { position: relative; }
+.suggest-box {
+  position: absolute; top: calc(100% + 6px); left: 0; right: 0;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 5px; z-index: 60;
+  box-shadow: 0 14px 36px rgba(0,0,0,0.38);
+  display: flex; flex-direction: column; gap: 1px;
+}
+.suggest-box.hidden { display: none; }
+.suggest-item {
+  display: flex; align-items: center; gap: 9px; text-align: left;
+  background: none; border: 0; border-radius: 8px; padding: 7px 9px;
+  color: var(--text); cursor: pointer; font: inherit; min-width: 0;
+}
+.suggest-item.active, .suggest-item:hover { background: var(--surface-hover); }
+.suggest-item .suggest-title { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.suggest-item .suggest-url { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.suggest-item .suggest-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.suggest-item .suggest-kind { font-size: 10.5px; color: var(--accent); flex-shrink: 0; }

@@ -70,6 +70,9 @@ fn compute_sizes(shell: &Shell) -> (i32, i32, i32) {
         _ => {}
     }
 
+    if top_h > 0 {
+        top_h += shell.suggest_h;
+    }
     (top_h, side_w, 0)
 }
 

@@ -1493,3 +1493,117 @@ if (settingsSearch) {
     });
   });
 }
+
+/* Address-bar suggestions from bookmarks + history. */
+function suggestionMatches(query) {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const seen = new Set();
+  const scored = [];
+  const consider = (title, url, kind, boost) => {
+    if (!url || seen.has(url)) return;
+    const host = hostOf(url).toLowerCase();
+    const t = (title || "").toLowerCase();
+    let score = -1;
+    if (host.startsWith(q) || host.replace(/^www\./, "").startsWith(q)) score = 100;
+    else if (t.startsWith(q)) score = 80;
+    else if (host.includes(q)) score = 60;
+    else if (t.includes(q) || url.toLowerCase().includes(q)) score = 40;
+    if (score < 0) return;
+    seen.add(url);
+    scored.push({ title: title || host, url, kind, score: score + boost });
+  };
+  for (const bm of state.bookmarks) consider(bm.title, bm.url, "Bookmark", 15);
+  state.history.forEach((h, i) => consider(h.title, h.url, "History", Math.max(0, 10 - i)));
+  return scored.sort((a, b) => b.score - a.score).slice(0, 7);
+}
+function attachSuggestions(prefix) {
+  const form = el(`${prefix}-url-form`);
+  const input = el(`${prefix}-url-input`);
+  if (!form || !input) return;
+  const box = document.createElement("div");
+  box.className = "suggest-box hidden";
+  box.setAttribute("role", "listbox");
+  form.appendChild(box);
+  let items = [];
+  let active = -1;
+  const expandTopbar = (h) => {
+    if (role === "topbar") post("/api/suggest-expand", { height: h });
+  };
+  const close = () => {
+    box.classList.add("hidden");
+    box.textContent = "";
+    items = [];
+    active = -1;
+    expandTopbar(0);
+  };
+  const choose = (item) => {
+    close();
+    navigate(item.url);
+    input.blur();
+  };
+  const render = () => {
+    const query = input.value;
+    const matches = suggestionMatches(query);
+    box.textContent = "";
+    items = [];
+    if (!query.trim() || !matches.length) { close(); return; }
+    const first = {
+      title: query.trim(),
+      url: normalizeUrl(query),
+      kind: /\s/.test(query.trim()) || !query.includes(".") ? "Search" : "Go",
+    };
+    items = [first, ...matches];
+    active = 0;
+    items.forEach((item, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "suggest-item" + (i === active ? " active" : "");
+      btn.appendChild(faviconNode(item.url, item.title));
+      const meta = document.createElement("span");
+      meta.className = "suggest-meta";
+      const title = document.createElement("span");
+      title.className = "suggest-title";
+      title.textContent = item.title;
+      const url = document.createElement("span");
+      url.className = "suggest-url";
+      url.textContent = item.url;
+      meta.append(title, url);
+      const kind = document.createElement("span");
+      kind.className = "suggest-kind";
+      kind.textContent = item.kind;
+      btn.append(meta, kind);
+      btn.addEventListener("mousedown", (e) => { e.preventDefault(); choose(item); });
+      box.appendChild(btn);
+    });
+    box.classList.remove("hidden");
+    expandTopbar(box.offsetHeight + 12);
+  };
+  const move = (delta) => {
+    if (!items.length) return;
+    active = (active + delta + items.length) % items.length;
+    [...box.children].forEach((node, i) =>
+      node.classList.toggle("active", i === active));
+  };
+  input.addEventListener("input", render);
+  input.addEventListener("focus", render);
+  input.addEventListener("blur", () => setTimeout(close, 120));
+  input.addEventListener("keydown", (e) => {
+    if (box.classList.contains("hidden")) return;
+    if (e.key === "ArrowDown") { e.preventDefault(); move(1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); move(-1); }
+    else if (e.key === "Enter" && active >= 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      choose(items[active]);
+    } else if (e.key === "Escape") { e.preventDefault(); close(); }
+    else if (e.key === "Tab" && active > 0) {
+      e.preventDefault();
+      input.value = items[active].url;
+      render();
+    }
+  }, true);
+  form.addEventListener("submit", close);
+}
+attachSuggestions("sidebar");
+attachSuggestions("topbar");

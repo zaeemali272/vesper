@@ -72,6 +72,8 @@ pub(crate) struct Shell {
     /// Transient reveal of an auto-hidden bar (Ctrl+L / find). Cleared on
     /// hover-out or navigation; never writes back to `auto_hide`.
     pub reveal: bool,
+    /// Extra top-bar height while address suggestions are open.
+    pub suggest_h: i32,
     pub pip: bool,
     pub pip_saved_bounds: Option<cef::Rect>,
     pub fullscreen: bool,
