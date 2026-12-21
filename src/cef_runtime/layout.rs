@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use cef::rc::Rc as _;
 use cef::{
-    AxisAlignment, BoxLayoutSettings, BrowserViewDelegate, ImplBoxLayout, ImplBrowserViewDelegate,
-    ImplOverlayController, ImplPanel, ImplView, ImplViewDelegate, Insets, Rect, RuntimeStyle, Size,
-    View, WrapBrowserViewDelegate, wrap_browser_view_delegate,
+    AlphaType, AxisAlignment, BoxLayoutSettings, BrowserViewDelegate, Button, ButtonDelegate,
+    ButtonState, CefString, ColorType, Image, ImplBoxLayout, ImplBrowserViewDelegate, ImplButton,
+    ImplButtonDelegate, ImplImage, ImplLabelButton, ImplOverlayController, ImplPanel, ImplView,
+    ImplViewDelegate, Insets, LabelButton, Rect, RuntimeStyle, Size, View, WrapBrowserViewDelegate,
+    WrapButtonDelegate, image_create, label_button_create, wrap_browser_view_delegate,
+    wrap_button_delegate,
 };
 
 use super::shell::Shell;
@@ -338,11 +341,108 @@ wrap_browser_view_delegate! {
     }
 }
 
-/// Round the page content corners with 14px radial-gradient masks in
-/// the frame colour (Zen style). Content rect mirrors the insets in
-/// apply_layout: attached to sidebar/topbar, 8px frame on free sides.
+pub(crate) const CORNER_RADIUS: i32 = 14;
+
+/// Build a 4x4-supersampled anti-aliased RGBA quarter-circle mask image
+/// at 1x (`14x14`) and 2x (`28x28`) in the given ARGB frame colour.
+/// Corner indices: 0 = tl, 1 = tr, 2 = bl, 3 = br.
+pub(crate) fn build_corner_image(corner: usize, argb: u32) -> Option<Image> {
+    let r = ((argb >> 16) & 0xff) as f32;
+    let g = ((argb >> 8) & 0xff) as f32;
+    let b = (argb & 0xff) as f32;
+    let image = image_create()?;
+    for scale in [1.0_f32, 2.0_f32] {
+        let size = (CORNER_RADIUS as f32 * scale) as usize;
+        let radius = size as f32;
+        let (cx, cy) = match corner {
+            0 => (radius, radius), // tl: transparent circle at bottom-right
+            1 => (0.0, radius),    // tr: transparent circle at bottom-left
+            2 => (radius, 0.0),    // bl: transparent circle at top-right
+            _ => (0.0, 0.0),       // br: transparent circle at top-left
+        };
+        let mut pixels = vec![0u8; size * size * 4];
+        for py in 0..size {
+            for px in 0..size {
+                let mut outside = 0u32;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let dx = (px as f32 + (sx as f32 + 0.5) / 4.0) - cx;
+                        let dy = (py as f32 + (sy as f32 + 0.5) / 4.0) - cy;
+                        if dx * dx + dy * dy >= radius * radius {
+                            outside += 1;
+                        }
+                    }
+                }
+                let a = (outside * 255 / 16) as f32 / 255.0;
+                let idx = (py * size + px) * 4;
+                pixels[idx] = (r * a).round() as u8;
+                pixels[idx + 1] = (g * a).round() as u8;
+                pixels[idx + 2] = (b * a).round() as u8;
+                pixels[idx + 3] = (a * 255.0).round() as u8;
+            }
+        }
+        let _ = image.add_bitmap(
+            scale,
+            size as i32,
+            size as i32,
+            ColorType::RGBA_8888,
+            AlphaType::PREMULTIPLIED,
+            Some(&pixels),
+        );
+    }
+    Some(image)
+}
+
+wrap_button_delegate! {
+    struct CornerDelegate {}
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size {
+                width: CORNER_RADIUS,
+                height: CORNER_RADIUS,
+            }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {}
+    }
+}
+
+/// Create a native non-interactive LabelButton displaying one corner mask.
+pub(crate) fn create_corner_button(corner: usize, argb: u32) -> Option<LabelButton> {
+    let mut delegate = CornerDelegate::new();
+    let btn = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
+    let v: View = (&btn).into();
+    v.set_background_color(0);
+    v.set_enabled(0);
+    v.set_focusable(0);
+    btn.set_ink_drop_enabled(0);
+    if let Some(mut img) = build_corner_image(corner, argb) {
+        btn.set_image(ButtonState::NORMAL, Some(&mut img));
+        btn.set_image(ButtonState::DISABLED, Some(&mut img));
+    }
+    Some(btn)
+}
+
+/// Regenerate all 4 corner-mask bitmaps when the frame theme colour changes.
+pub(crate) fn update_corner_images(shell: &Shell) {
+    for (i, btn) in shell.corner_buttons.iter().enumerate() {
+        if let Some(btn) = btn
+            && let Some(mut img) = build_corner_image(i, shell.frame_bg)
+        {
+            btn.set_image(ButtonState::NORMAL, Some(&mut img));
+            btn.set_image(ButtonState::DISABLED, Some(&mut img));
+        }
+    }
+}
+
+/// Round the page content corners with native 14px RGBA anti-aliased
+/// mask overlays in the frame colour (Zen style). Content rect mirrors
+/// the insets in apply_layout: attached to sidebar/topbar, 8px frame on
+/// free sides.
 fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
-    const R: i32 = 14;
     let win = shell.window.bounds();
     let left = if side_w > 0 || borderless { 0 } else { 8 };
     let top = if top_h > 0 || borderless { 0 } else { 8 };
@@ -353,17 +453,17 @@ fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
     let h = (win.height - y - frame).max(0);
     let positions = [
         (x, y),
-        (x + w - R, y),
-        (x, y + h - R),
-        (x + w - R, y + h - R),
+        (x + w - CORNER_RADIUS, y),
+        (x, y + h - CORNER_RADIUS),
+        (x + w - CORNER_RADIUS, y + h - CORNER_RADIUS),
     ];
     for (overlay, (cx, cy)) in shell.corner_overlays.iter().zip(positions) {
         if let Some(overlay) = overlay {
             overlay.set_bounds(Some(&Rect {
                 x: cx,
                 y: cy,
-                width: R,
-                height: R,
+                width: CORNER_RADIUS,
+                height: CORNER_RADIUS,
             }));
             overlay.set_visible(if borderless { 0 } else { 1 });
         }

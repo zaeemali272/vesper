@@ -1357,22 +1357,42 @@ window.addEventListener("keydown", (e) => {
 
 /* ---------------- startup ---------------- */
 applyTheme();
-if (role === "drawer") {
-  const panel = queryParams.get("panel");
-  showDrawerPanel(
-    ["settings", "adblock", "bookmarks", "history", "downloads"].includes(panel) ? panel : "settings",
-  );
-}
+if (role === "hover" || role === "corner") {
+  // Lightweight overlay roles clear document.body; keep theme synced
+  // without running the full sidebar/topbar DOM pollers.
+  (async function pollMinimalTheme() {
+    try {
+      const since = state.version === null ? "" : `?since=${state.version}`;
+      const res = await api(`/api/state${since}`);
+      if (res.status !== 204) {
+        const data = await res.json();
+        state.version = data.version;
+        const s = data.state || {};
+        state.themeMode = THEME_MODES.includes(s.theme_mode) ? s.theme_mode : "dark";
+        state.accent = safeAccent(s.accent);
+        applyTheme();
+      }
+    } catch {}
+    setTimeout(pollMinimalTheme, 1200);
+  })();
+} else {
+  if (role === "drawer") {
+    const panel = queryParams.get("panel");
+    showDrawerPanel(
+      ["settings", "adblock", "bookmarks", "history", "downloads"].includes(panel) ? panel : "settings",
+    );
+  }
 
-/* ---------------- polling ---------------- */
-async function pollState() {
-  await syncState();
-  setTimeout(pollState, 600);
+  /* ---------------- polling ---------------- */
+  async function pollState() {
+    await syncState();
+    setTimeout(pollState, 600);
+  }
+  async function pollStats() {
+    await syncStats();
+    const busy = state.loadingTabs.size > 0 || state.optimisticLoading.size > 0;
+    setTimeout(pollStats, busy ? 500 : 2000);
+  }
+  pollState();
+  pollStats();
 }
-async function pollStats() {
-  await syncStats();
-  const busy = state.loadingTabs.size > 0 || state.optimisticLoading.size > 0;
-  setTimeout(pollStats, busy ? 500 : 2000);
-}
-pollState();
-pollStats();

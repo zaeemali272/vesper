@@ -212,6 +212,7 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
         }
         UiCommand::SetFrameBg(argb) => {
             shell.frame_bg = *argb;
+            super::layout::update_corner_images(shell);
             apply_layout(shell);
         }
         UiCommand::NavAction(action) => nav_action(shell, action),
