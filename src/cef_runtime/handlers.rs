@@ -327,12 +327,13 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
   style.textContent =
     'html { scrollbar-width: none !important; }' +
     'html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }' +
-    '*::-webkit-scrollbar { width: 8px; height: 8px; background: transparent; }' +
+    '* { scrollbar-width: thin; scrollbar-color: rgba(150,150,160,0.55) transparent; }' +
+    '*::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }' +
     '*::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }' +
     '*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }' +
-    '*::-webkit-scrollbar-thumb { background: rgba(150,150,160,0.45); border-radius: 999px;' +
-    ' border: 2px solid transparent; background-clip: padding-box; }' +
-    '*::-webkit-scrollbar-thumb:hover { background: rgba(150,150,160,0.7);' +
+    '*::-webkit-scrollbar-thumb { background: rgba(150,150,160,0.55); border-radius: 999px;' +
+    ' border: 2px solid transparent; background-clip: padding-box; min-height: 40px; }' +
+    '*::-webkit-scrollbar-thumb:hover { background: rgba(170,170,180,0.8);' +
     ' border: 2px solid transparent; background-clip: padding-box; }';
   (document.head || document.documentElement).appendChild(style);
   let thumb = null, hideTimer = null;
@@ -342,8 +343,8 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
     if (!thumb && document.documentElement) {
       thumb = document.createElement('div');
       thumb.id = 'vesper-float-thumb';
-      thumb.style.cssText = 'position:fixed;top:0;right:3px;width:7px;border-radius:999px;' +
-        'background:rgba(150,150,160,0.5);pointer-events:none;z-index:2147483646;' +
+      thumb.style.cssText = 'position:fixed;top:0;right:4px;width:9px;border-radius:999px;' +
+        'background:rgba(150,150,160,0.65);pointer-events:none;z-index:2147483646;' +
         'opacity:0;transition:opacity 0.18s ease;';
       document.documentElement.appendChild(thumb);
     }
@@ -371,6 +372,11 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
       hideTimer = setTimeout(() => { el.style.opacity = '0'; }, 900);
     }
   };
+  setInterval(() => {
+    if (!document.getElementById('vesper-scrollbar')) {
+      (document.head || document.documentElement).appendChild(style);
+    }
+  }, 2000);
   window.addEventListener('scroll', () => updateThumb(true), { passive: true });
   window.addEventListener('wheel', () => updateThumb(true), { passive: true });
   window.addEventListener('resize', () => updateThumb(false), { passive: true });
@@ -430,9 +436,6 @@ wrap_load_handler! {
             _transition_type: TransitionType,
         ) {
             let Some(frame) = frame else { return };
-            if frame.is_main() == 0 {
-                return;
-            }
             let url = CefString::from(&frame.url()).to_string();
             if url.is_empty() || is_chrome_url(&url) {
                 return;
@@ -447,9 +450,6 @@ wrap_load_handler! {
             _http_status_code: ::std::os::raw::c_int,
         ) {
             let Some(frame) = frame else { return };
-            if frame.is_main() == 0 {
-                return;
-            }
             let url = CefString::from(&frame.url()).to_string();
             if url.is_empty() || is_chrome_url(&url) {
                 return;
