@@ -7,6 +7,47 @@ on:
     branches: [main]
 
 jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (core)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run unit & IPC tests
+        run: cargo test --locked
+
+  clippy-cef:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install CEF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libglib2.0-dev libnss3-dev libnspr4-dev libasound2-dev \
+            libdbus-1-dev libatk1.0-dev libatk-bridge2.0-dev libcups2-dev \
+            libdrm-dev libgbm-dev libxkbcommon-dev libxcomposite-dev \
+            libxdamage-dev libxfixes-dev libxrandr-dev libpango1.0-dev \
+            libcairo2-dev libwayland-dev
+
+      - name: Clippy (CEF feature)
+        run: cargo clippy --locked --features cef --all-targets -- -D warnings
+
   build-and-test:
     strategy:
       matrix:

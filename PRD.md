@@ -13,11 +13,11 @@ Cross-platform privacy-first browser combining Zen-style UI with Brave-level spe
   - Compact auto-hiding vertical sidebar
   - Workspace switcher & per-workspace accent colors
   - Floating command/URL bar (`Ctrl+L` / `Ctrl+T`) and split-view layout
-- [ ] **M2 — CEF Engine Integration (`cef-rs`)**
+- [x] **M2 — CEF Engine Integration (`cef-rs`)**
   - Frameless cross-platform window (Linux Wayland/X11 + Windows)
   - Hook `PrivacyEngine::should_block` & `sanitize_url` into `CefResourceRequestHandler::OnBeforeResourceLoad`
   - Per-workspace `CefRequestContext` cookie/storage isolation
   - Tab sleeping for idle background tabs
-- [ ] **M3 — Filter Lists & Cross-Platform CI**
+- [ ] **M3 — Filter Lists & Cross-Platform CI** (filters + CI done; CEF-bundled release packaging still open)
   - Auto-update EasyList / EasyPrivacy / uBlock filter lists into `data_dir`
   - GitHub Actions builds for Linux (AppImage / `.tar.gz`) and Windows (`.exe` / `.zip`)

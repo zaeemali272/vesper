@@ -19,7 +19,8 @@
 ## Phase 4: CEF Engine Integration (`cef-rs`)
 - [x] `CefBridge` hook layer (`src/cef_shell.rs`) mapping `PrivacyEngine::should_block` & `sanitize_url` + per-workspace `profiles/<id>` isolation
 - [x] Native Chromium/CEF 158 runtime & window (`src/cef_runtime.rs` with `--features cef --cef --url ...`) hooking `adblock-rust` + HTTPS-Only + param stripping into `OnBeforeResourceLoad`
-- [ ] Wire Zen-style WebUI chrome (`ui/`) alongside multi-tab CEF `BrowserView`s & background tab sleeping
+- [x] Wire Zen-style WebUI chrome (`ui/`) alongside multi-tab CEF `BrowserView`s & background tab sleeping (inactive views detached + was_hidden, restored tabs load lazily)
+- [x] Per-space `RequestContext` profile isolation, split view, popup-to-new-tab, full shortcut set
 
 ## Phase 5: Filter Lists & Cross-Platform CI
 - [x] `FilterManager` (`src/filters.rs`) loading `data_dir/filters/*.txt` + `--update-filters`

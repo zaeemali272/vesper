@@ -2,6 +2,9 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 
+/// Browser chrome palette. These defaults must match the CSS variables in
+/// `ui/styles.css` exactly, so first paint and post-sync paint are identical
+/// (no colour flash when the state arrives).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Theme {
     pub background: String,
@@ -15,12 +18,12 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            background: "#11111b".into(),
-            surface: "#1e1e2e".into(),
-            surface_hover: "#313244".into(),
-            accent: "#89b4fa".into(),
-            text: "#cdd6f4".into(),
-            muted: "#a6adc8".into(),
+            background: "#0c0f10".into(),
+            surface: "#14181a".into(),
+            surface_hover: "#1f2629".into(),
+            accent: "#8fd0a8".into(),
+            text: "#e7ebe9".into(),
+            muted: "#9aa5a0".into(),
         }
     }
 }
@@ -37,19 +40,72 @@ impl Theme {
             return theme;
         };
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(bg) = val.get("background").and_then(|v| v.as_str()) {
-                theme.background = bg.to_string();
-            }
-            if let Some(surf) = val.get("surface_container").and_then(|v| v.as_str()) {
-                theme.surface = surf.to_string();
-            }
-            if let Some(acc) = val.get("primary").and_then(|v| v.as_str()) {
-                theme.accent = acc.to_string();
-            }
-            if let Some(txt) = val.get("on_surface").and_then(|v| v.as_str()) {
-                theme.text = txt.to_string();
-            }
+            let pick = |key: &str, slot: &mut String| {
+                if let Some(v) = val.get(key).and_then(|v| v.as_str())
+                    && is_hex_color(v)
+                {
+                    *slot = v.to_string();
+                }
+            };
+            pick("background", &mut theme.background);
+            pick("surface_container", &mut theme.surface);
+            pick("primary", &mut theme.accent);
+            pick("on_surface", &mut theme.text);
         }
         theme
+    }
+}
+
+fn is_hex_color(v: &str) -> bool {
+    let hex = v.trim().strip_prefix('#').unwrap_or("");
+    matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub const THEME_MODES: &[&str] = &["auto", "dark", "amoled", "light"];
+#[allow(dead_code)] // mirrored by the chrome UI swatch row
+pub const ACCENT_COLORS: &[&str] = &[
+    "#8fd0a8", "#8fc3e8", "#b4a7e8", "#e29bb0", "#e0b184", "#e8e3a1", "#7fd4c1", "#f0f0f0",
+];
+
+impl Theme {
+    /// Palette for a theme mode + accent. `auto` resolves to dark here;
+    /// the chrome UI resolves auto against the OS colour scheme live and
+    /// reports the effective surface back through /api/theme.
+    pub fn palette(mode: &str, accent: &str) -> Self {
+        let accent = if is_hex_color(accent) {
+            accent.to_string()
+        } else {
+            "#8fd0a8".into()
+        };
+        match mode {
+            "amoled" => Self {
+                background: "#000000".into(),
+                surface: "#050607".into(),
+                surface_hover: "#12161a".into(),
+                accent,
+                text: "#f2f5f3".into(),
+                muted: "#8b968f".into(),
+            },
+            "light" => Self {
+                background: "#eef1ef".into(),
+                surface: "#f7f9f7".into(),
+                surface_hover: "#e3e9e4".into(),
+                accent,
+                text: "#18201b".into(),
+                muted: "#5d6a61".into(),
+            },
+            _ => Self {
+                accent,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Surface colour as ARGB for CEF frame backgrounds.
+    pub fn surface_argb(&self) -> u32 {
+        let hex = self.surface.trim().trim_start_matches('#');
+        u32::from_str_radix(hex, 16)
+            .map(|v| 0xff00_0000 | v)
+            .unwrap_or(0xff14_181a)
     }
 }

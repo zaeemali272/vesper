@@ -1,11 +1,11 @@
 # Vesper Browser — State
 
-- **Current Phase**: Phase 4 — Native CEF 158 Window Running; Next: Multi-tab Zen Chrome + CEF Views Integration
-- **Completed Phases**: Phase 1 (Core), Phase 2 (Zen UI Prototype), Phase 3 (IPC Bridge), Phase 4A (Native CEF 158 Window + `OnBeforeResourceLoad` Privacy Hook), Phase 5 Foundations (`FilterManager`, GitHub Actions CI)
-- **Tooling**:
-  - GSD v1.42.3 installed locally in `.agent/` (`gsd-sdk` at `~/.local/bin/gsd-sdk`)
-  - CodeRabbit CLI `0.9.8` installed at `~/.local/bin/coderabbit`
-- **Last Verified Checks**:
-  - `cargo test`: 7 passed, 0 failed
-  - `cargo build --features cef`: succeeded (CEF 158.1.0+158.0.7)
-  - `./target/debug/vesper --cef --url https://cafronic.com`: running (`task-1685`)
+- **Current Phase**: Phase 4 complete on branch `fix/p0-security-ui-multitab` — multi-tab CEF shell + per-space profiles; awaiting owner smoke test on NixOS before merge
+- **Completed**: Phase 1 (Core), Phase 2 (Zen UI), Phase 3 (IPC bridge), Phase 4 (CEF multi-tab + spaces isolation + split view), Phase 5 foundations (filters, CI)
+- **2026-12-21 fix pass** (review-driven): IPC token/Host/Origin auth, chrome XSS fix, live tab URL/title sync, persisted history, closed-tab reopen, popup-to-new-tab, full shortcut set, versioned state sync (no 1s full re-render), shared disk-cached adblock engine with live filter reload, cosmetic filtering via adblock-rust, main-frame-only URL sanitizing, sandbox on by default, GPU switches gated behind env, UI overhaul (collapsed drawer, horizontal settings/find, one palette, responsive topbar), cef_runtime split into modules
+- **Last Verified Checks** (Merlin VM, no display):
+  - `cargo test`: 17 passed
+  - `cargo clippy --all-targets -- -D warnings`: clean
+  - `cargo clippy --features cef --all-targets -- -D warnings`: clean
+  - UI screenshots verified for vertical/horizontal/hybrid/collapsed + drawer
+  - CEF window runtime: NOT verified here — owner smoke test on NixOS pending (sandbox, video/GPU, Wayland PiP/fullscreen, space isolation)
