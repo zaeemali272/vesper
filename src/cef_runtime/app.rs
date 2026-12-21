@@ -7,12 +7,13 @@ use std::sync::{Arc, mpsc};
 use cef::rc::Rc as _;
 use cef::{
     App, BrowserProcessHandler, BrowserSettings, BrowserView, CefString, CommandLine, DockingMode,
-    ImplApp, ImplBrowserProcessHandler, ImplCommandLine, ImplOverlayController, ImplPanel,
-    ImplPanelDelegate, ImplViewDelegate, ImplWindow, ImplWindowDelegate, Rect, Settings, ThreadId,
-    View, Window, WindowDelegate, WrapApp, WrapBrowserProcessHandler, WrapWindowDelegate,
-    args::Args, browser_view_create, execute_process, initialize, panel_create, post_task,
-    quit_message_loop, run_message_loop, shutdown, window_create_top_level, wrap_app,
-    wrap_browser_process_handler, wrap_window_delegate,
+    ImplApp, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler, ImplBrowserView,
+    ImplCommandLine, ImplOverlayController, ImplPanel, ImplPanelDelegate, ImplViewDelegate,
+    ImplWindow, ImplWindowDelegate, Rect, Settings, ThreadId, View, Window, WindowDelegate,
+    WrapApp, WrapBrowserProcessHandler, WrapWindowDelegate, args::Args, browser_view_create,
+    execute_process, initialize, panel_create, post_task, quit_message_loop, run_message_loop,
+    shutdown, window_create_top_level, wrap_app, wrap_browser_process_handler,
+    wrap_window_delegate,
 };
 use directories::ProjectDirs;
 
@@ -40,6 +41,7 @@ struct InitialState {
     split: Option<(TabRef, TabRef)>,
     data_dir: PathBuf,
     frame_bg: u32,
+    dark_mode: bool,
 }
 
 impl Default for InitialState {
@@ -50,7 +52,8 @@ impl Default for InitialState {
             auto_hide: "none".into(),
             split: None,
             data_dir: std::env::temp_dir().join("vesper-data"),
-            frame_bg: parse_hex_argb("#14181a"),
+            frame_bg: parse_hex_argb("#0c0f10"),
+            dark_mode: true,
         }
     }
 }
@@ -167,6 +170,19 @@ wrap_window_delegate! {
 
             window.set_title(Some(&CefString::from("Vesper")));
             window.show();
+            // Open maximized like a normal browser, not a floating popup.
+            window.maximize();
+            // The restored active tab's view was created before the
+            // window existed and can stay unpainted (blank white) until
+            // a resize. Force layout + repaint now.
+            shell::with_shell(|shell| {
+                shell.window.layout();
+                for tab in shell.tabs.values() {
+                    if let Some(host) = tab.view.browser().and_then(|b| b.host()) {
+                        host.was_resized();
+                    }
+                }
+            });
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
@@ -358,8 +374,9 @@ wrap_app! {
         ) {
             let Some(cmd) = command_line else { return };
             // Conservative defaults: no forced GL backend, no GPU blocklist
-            // override, no forced dark mode (the chrome theme handles it).
-            // Forcing those is a classic source of video tearing/choppiness.
+            // override. Dark mode follows the Vesper theme so native
+            // context menus and prefers-color-scheme match the chrome
+            // (light menus/pages under a dark theme was a bug).
             let mut features = "WebUIDarkMode,OverlayScrollbar,TouchpadOverscrollHistoryNavigation"
                 .to_string();
             if std::env::var_os("VESPER_GPU_TWEAKS").is_some() {
@@ -370,6 +387,9 @@ wrap_app! {
                 Some(&CefString::from("enable-features")),
                 Some(&CefString::from(features.as_str())),
             );
+            if self.initial.dark_mode {
+                cmd.append_switch(Some(&CefString::from("force-dark-mode")));
+            }
             #[cfg(target_os = "linux")]
             cmd.append_switch_with_value(
                 Some(&CefString::from("ozone-platform-hint")),
@@ -433,6 +453,7 @@ pub fn run_cef_browser(
         .map(|d| d.data_dir().to_path_buf())
         .unwrap_or_else(|| std::env::temp_dir().join("vesper-data"));
     let _ = std::fs::create_dir_all(&data_dir);
+    migrate_legacy_profiles(&data_dir);
     let session_path = data_dir.join("session.json");
 
     let active_tab = state.active_tab().map(|tab| {
@@ -459,7 +480,8 @@ pub fn run_cef_browser(
             Some((member(a)?, member(b)?))
         }),
         data_dir: data_dir.clone(),
-        frame_bg: parse_hex_argb(&theme.surface),
+        frame_bg: parse_hex_argb(&theme.background),
+        dark_mode: state.theme_mode != "light",
     };
 
     let mut app = VesperApp::new(initial.clone());
@@ -529,4 +551,43 @@ pub fn run_cef_browser(
     run_message_loop();
     shutdown();
     0
+}
+
+/// One-time migration: profiles used to live at cef_cache/profiles/<id>
+/// (invalid under Chrome-runtime CEF, which needs direct children of
+/// root_cache_path) and now live at cef_cache/space-<id>. Move the old
+/// profile (cookies/logins) over so users are not signed out everywhere.
+fn migrate_legacy_profiles(data_dir: &std::path::Path) {
+    let legacy_root = data_dir.join("cef_cache").join("profiles");
+    let Ok(entries) = std::fs::read_dir(&legacy_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry.path();
+        if !old.is_dir() {
+            continue;
+        }
+        let Some(name) = old.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let new = data_dir.join("cef_cache").join(format!("space-{name}"));
+        let old_has_cookies =
+            old.join("Network").join("Cookies").exists() || old.join("Cookies").exists();
+        if !old_has_cookies {
+            continue;
+        }
+        if new.exists() {
+            // Keep the fresh profile aside rather than deleting it.
+            let backup = data_dir
+                .join("cef_cache")
+                .join(format!("space-{name}.pre-migration"));
+            if backup.exists() {
+                continue;
+            }
+            if std::fs::rename(&new, &backup).is_err() {
+                continue;
+            }
+        }
+        let _ = std::fs::rename(&old, &new);
+    }
 }

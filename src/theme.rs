@@ -101,11 +101,12 @@ impl Theme {
         }
     }
 
-    /// Surface colour as ARGB for CEF frame backgrounds.
-    pub fn surface_argb(&self) -> u32 {
-        let hex = self.surface.trim().trim_start_matches('#');
+    /// Background colour as ARGB for CEF frame backgrounds, so frame
+    /// strips match the sidebar/topbar exactly (one themed colour).
+    pub fn background_argb(&self) -> u32 {
+        let hex = self.background.trim().trim_start_matches('#');
         u32::from_str_radix(hex, 16)
             .map(|v| 0xff00_0000 | v)
-            .unwrap_or(0xff14_181a)
+            .unwrap_or(0xff0c_0f10)
     }
 }

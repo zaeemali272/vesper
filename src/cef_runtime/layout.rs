@@ -26,7 +26,7 @@ const HOVER_EDGE: i32 = 5;
 /// Floating drawer overlay size (overlaps page content; never resizes
 /// the sidebar/topbar — expanding the collapsed rail was the bug).
 pub(crate) const DRAWER_OVERLAY_W: i32 = 340;
-pub(crate) const DRAWER_OVERLAY_H: i32 = 600;
+pub(crate) const DRAWER_OVERLAY_H: i32 = 500;
 
 /// (topbar height, sidebar width, padding) for the current shell state.
 fn compute_sizes(shell: &Shell) -> (i32, i32, i32) {
@@ -107,8 +107,10 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
     let content_settings = BoxLayoutSettings {
         horizontal: 1,
         inside_border_insets: Insets {
+            // Attached to sidebar/topbar: no strip on those sides.
+            // Rounded-corner frame only on the free sides.
             top: if top_h > 0 { 0 } else { content_inset },
-            left: content_inset,
+            left: if side_w > 0 { 0 } else { content_inset },
             bottom: content_inset,
             right: content_inset,
         },

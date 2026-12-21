@@ -683,7 +683,7 @@ pub fn dispatch_request(
             };
             ctx.bump();
             let palette = crate::theme::Theme::palette(&mode, &accent);
-            send_cmd(ctx, UiCommand::SetFrameBg(palette.surface_argb()));
+            send_cmd(ctx, UiCommand::SetFrameBg(palette.background_argb()));
             json_ok(
                 serde_json::json!({ "mode": mode, "accent": accent, "theme": palette }).to_string(),
             )
