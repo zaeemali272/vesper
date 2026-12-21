@@ -861,7 +861,7 @@ function showDrawerPanel(panel) {
   state.drawerPanel = panel;
   state.drawerOpen = true;
   drawerEl.classList.remove("hidden");
-  for (const name of ["settings", "adblock", "bookmarks", "history", "downloads"]) {
+  for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"]) {
     el(`drawer-tab-${name}`).classList.toggle("active", name === panel);
     el(`panel-${name}`).classList.toggle("hidden", name !== panel);
   }
@@ -1016,7 +1016,7 @@ el("topbar-settings-btn").addEventListener("click", () => toggleDrawer("settings
 el("open-bookmarks-btn").addEventListener("click", () => toggleDrawer("bookmarks"));
 el("open-downloads-btn").addEventListener("click", () => toggleDrawer("downloads"));
 el("open-history-btn").addEventListener("click", () => toggleDrawer("history"));
-for (const name of ["settings", "adblock", "bookmarks", "history", "downloads"]) {
+for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"]) {
   el(`drawer-tab-${name}`).addEventListener("click", () => showDrawerPanel(name));
 }
 el("drawer-close").addEventListener("click", closeDrawer);
@@ -1379,7 +1379,7 @@ if (role === "hover" || role === "corner") {
   if (role === "drawer") {
     const panel = queryParams.get("panel");
     showDrawerPanel(
-      ["settings", "adblock", "bookmarks", "history", "downloads"].includes(panel) ? panel : "settings",
+      ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"].includes(panel) ? panel : "settings",
     );
   }
 
@@ -1395,4 +1395,101 @@ if (role === "hover" || role === "corner") {
   }
   pollState();
   pollStats();
+}
+
+/* Extensions manager (drawer + full settings share one renderer). */
+async function apiJson(path, payload) {
+  const res = await fetch(path, {
+    method: payload ? "POST" : "GET",
+    headers: { "Content-Type": "application/json", "X-Vesper-Token": TOKEN },
+    body: payload ? JSON.stringify(payload) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "request failed");
+  return data;
+}
+function renderExtensions(list) {
+  for (const listId of ["ext-list", "sp-ext-list"]) {
+    const ul = el(listId);
+    if (!ul) continue;
+    ul.textContent = "";
+    if (!list.length) {
+      const li = document.createElement("li");
+      li.className = "ext-empty";
+      li.textContent = "No extensions installed yet.";
+      ul.appendChild(li);
+      continue;
+    }
+    for (const ext of list) {
+      const li = document.createElement("li");
+      li.className = "ext-item";
+      const meta = document.createElement("div");
+      meta.className = "ext-meta";
+      const name = document.createElement("div");
+      name.className = "ext-name";
+      name.textContent = `${ext.name} ${ext.version ? "· " + ext.version : ""}`;
+      const desc = document.createElement("div");
+      desc.className = "ext-desc";
+      desc.textContent = ext.description || ext.id;
+      meta.append(name, desc);
+      const toggle = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.className = "switch";
+      toggle.checked = ext.enabled;
+      toggle.title = "Enable/disable (applies on restart)";
+      toggle.addEventListener("change", () =>
+        extAction({ action: "toggle", id: ext.id, enabled: toggle.checked }));
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "chip-btn danger-chip";
+      remove.textContent = "Remove";
+      remove.addEventListener("click", () =>
+        extAction({ action: "remove", id: ext.id }));
+      li.append(meta, toggle, remove);
+      ul.appendChild(li);
+    }
+  }
+}
+function extStatus(msg) {
+  for (const id of ["ext-status", "sp-ext-status"]) {
+    const node = el(id);
+    if (node) node.textContent = msg;
+  }
+}
+async function extAction(payload) {
+  try {
+    const data = await apiJson("/api/extensions", payload);
+    renderExtensions(data.extensions || []);
+    extStatus("Done — restart Vesper to apply.");
+  } catch (err) {
+    extStatus(err.message);
+  }
+}
+async function loadExtensions() {
+  try {
+    const data = await apiJson("/api/extensions");
+    renderExtensions(data.extensions || []);
+  } catch { /* core offline */ }
+}
+for (const [inputId, btnId] of [["ext-input", "ext-install-btn"], ["sp-ext-input", "sp-ext-install-btn"]]) {
+  const btn = el(btnId);
+  if (!btn) continue;
+  btn.addEventListener("click", async () => {
+    const input = el(inputId).value.trim();
+    if (!input) return;
+    extStatus("Downloading extension…");
+    await extAction({ action: "install", input });
+    el(inputId).value = "";
+  });
+}
+loadExtensions();
+
+const settingsSearch = el("settings-search");
+if (settingsSearch) {
+  settingsSearch.addEventListener("input", () => {
+    const q = settingsSearch.value.trim().toLowerCase();
+    document.querySelectorAll(".settings-section").forEach((section) => {
+      section.style.display = !q || section.textContent.toLowerCase().includes(q) ? "" : "none";
+    });
+  });
 }

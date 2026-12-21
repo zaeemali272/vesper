@@ -1,6 +1,7 @@
 #[cfg(feature = "cef")]
 mod cef_runtime;
 mod cef_shell;
+mod extensions;
 mod filters;
 mod ipc;
 mod privacy;

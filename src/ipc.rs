@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use serde::{Deserialize, Serialize};
 
+use crate::extensions;
 use crate::filters::FilterManager;
 use crate::privacy::PrivacyEngine;
 use crate::theme::Theme;
@@ -1083,6 +1084,45 @@ pub fn dispatch_request(
             ctx.bump();
             send_cmd(ctx, command);
             json_ok(serde_json::json!({ "split": pair }).to_string())
+        }
+        ("GET", "/api/extensions") => json_ok(
+            serde_json::json!({ "extensions": extensions::list_extensions(&ctx.data_dir) })
+                .to_string(),
+        ),
+        ("POST", "/api/extensions") => {
+            #[derive(Deserialize)]
+            struct ExtRequest {
+                action: String,
+                #[serde(default)]
+                input: String,
+                #[serde(default)]
+                id: String,
+                #[serde(default)]
+                enabled: bool,
+            }
+            let Ok(req) = serde_json::from_str::<ExtRequest>(body) else {
+                return bad_request();
+            };
+            let result = match req.action.as_str() {
+                "install" => extensions::install_extension(&ctx.data_dir, &req.input).map(|_| ()),
+                "toggle" => extensions::set_enabled(&ctx.data_dir, &req.id, req.enabled),
+                "remove" => extensions::remove_extension(&ctx.data_dir, &req.id),
+                _ => Err("unknown action".to_string()),
+            };
+            match result {
+                Ok(()) => json_ok(
+                    serde_json::json!({
+                        "extensions": extensions::list_extensions(&ctx.data_dir),
+                        "restart_required": true,
+                    })
+                    .to_string(),
+                ),
+                Err(msg) => (
+                    "400 Bad Request",
+                    "application/json",
+                    serde_json::json!({ "error": msg }).to_string(),
+                ),
+            }
         }
         _ => (
             "404 Not Found",

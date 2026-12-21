@@ -476,7 +476,10 @@ wrap_app! {
                 let mut paths: Vec<String> = entries
                     .flatten()
                     .map(|e| e.path())
-                    .filter(|path| path.join("manifest.json").exists())
+                    .filter(|path| {
+                        path.join("manifest.json").exists()
+                            && !path.join(crate::extensions::DISABLED_MARKER).exists()
+                    })
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect();
                 paths.sort();

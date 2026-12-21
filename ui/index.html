@@ -174,6 +174,7 @@
           <button id="drawer-tab-bookmarks" class="drawer-tab" role="tab">Saved</button>
           <button id="drawer-tab-history" class="drawer-tab" role="tab">History</button>
           <button id="drawer-tab-downloads" class="drawer-tab" role="tab">Files</button>
+          <button id="drawer-tab-extensions" class="drawer-tab" role="tab">Ext</button>
           <button id="drawer-close" class="icon-btn small" title="Close panel (Esc)" aria-label="Close panel">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
@@ -282,12 +283,25 @@
         <div id="panel-downloads" class="drawer-body hidden">
           <ul id="downloads-list" class="entry-list"></ul>
         </div>
+        <div id="panel-extensions" class="drawer-body hidden">
+          <div class="settings-group">
+            <div class="settings-label">Install from Chrome Web Store</div>
+            <div class="ext-install-row">
+              <input id="ext-input" class="url-input" type="text" placeholder="Paste extension link or id" autocomplete="off" spellcheck="false" aria-label="Extension link or id" />
+              <button id="ext-install-btn" type="button" class="chip-btn">Install</button>
+            </div>
+            <div id="ext-status" class="status-msg" role="status"></div>
+          </div>
+          <div class="settings-divider"></div>
+          <ul id="ext-list" class="ext-list"></ul>
+        </div>
       </section>
       <!-- Full settings page (?role=settings, opened in a normal tab) -->
       <main id="settings-page" class="settings-page" aria-label="Vesper settings">
         <div class="settings-page-inner">
           <h1 class="settings-title">Settings</h1>
           <p class="settings-subtitle">Vesper preferences. Changes save automatically.</p>
+          <input id="settings-search" class="url-input settings-search" type="text" placeholder="Search settings" autocomplete="off" spellcheck="false" aria-label="Search settings" />
 
           <section class="settings-section">
             <h2>Appearance</h2>
@@ -380,8 +394,15 @@
           <section class="settings-section">
             <h2>Extensions</h2>
             <div class="settings-card">
-              <p class="settings-text">Vesper loads unpacked extensions. Drop an extension folder containing <code>manifest.json</code> into <code>~/.local/share/vesper/extensions/</code> and restart Vesper.</p>
-              <p class="settings-text">Chrome Web Store one-click installs are not supported in CEF, so download the extension package, unzip it, and place the folder there instead.</p>
+              <p class="settings-text">Install extensions into Vesper itself — paste a Chrome Web Store link (or extension id) and Vesper downloads and unpacks it into its own profile. Nothing is installed into Chrome/Chromium, and no history or data is shared with them. Changes apply after restarting Vesper.</p>
+              <div class="ext-install-row">
+                <input id="sp-ext-input" class="url-input" type="text" placeholder="Paste Chrome Web Store link or extension id" autocomplete="off" spellcheck="false" aria-label="Extension link or id" />
+                <button id="sp-ext-install-btn" type="button" class="chip-btn">Install</button>
+              </div>
+              <div id="sp-ext-status" class="status-msg" role="status"></div>
+              <div class="settings-divider"></div>
+              <ul id="sp-ext-list" class="ext-list"></ul>
+              <p class="settings-text">Manual route still works: drop an unpacked extension folder into <code>~/.local/share/vesper/extensions/</code> and restart.</p>
             </div>
           </section>
 
