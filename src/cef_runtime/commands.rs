@@ -92,15 +92,21 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             tab_id,
             activate: next,
         } => {
-            shell.destroy_tab(tab_id);
+            // Instant close: hide the closing page and show the next tab
+            // FIRST, destroy the closing browser after. Destroying first
+            // left the dead page on screen while CEF tore it down.
+            if let Some(tab) = shell.tabs.get(tab_id) {
+                let view: View = (&tab.view).into();
+                view.set_visible(0);
+            }
             if let Some((next_id, workspace_id, url)) = next {
-                let created = shell.ensure_tab(next_id, workspace_id, url);
-                let _ = created;
+                shell.ensure_tab(next_id, workspace_id, url);
                 shell.active_tab = Some(next_id.clone());
             }
             shell.show_tabs();
             apply_layout(shell);
             shell.focus_active_content();
+            shell.destroy_tab(tab_id);
         }
         UiCommand::SplitView { pair } => {
             shell.split = pair

@@ -26,7 +26,7 @@ use directories::UserDirs;
 
 use crate::ipc::{
     ADBLOCK_ENABLED, BLOCKED_COUNT, DOWNLOADS, DownloadEntry, HTTPS_ONLY_ENABLED, LiveEvent,
-    STRIP_PARAMS_ENABLED, send_live_event, shared_privacy,
+    STRIP_PARAMS_ENABLED, send_live_event, shared_privacy, site_allowlisted,
 };
 use crate::privacy::sanitize_with;
 
@@ -56,7 +56,7 @@ wrap_client! {
             Some(VesperLifeSpanHandler::new(self.workspace_id.clone()))
         }
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(VesperLoadHandler::new())
+            Some(VesperLoadHandler::new(self.tab_id.clone()))
         }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(VesperRequestHandler::new())
@@ -256,6 +256,8 @@ wrap_resource_request_handler! {
             if !ADBLOCK_ENABLED.load(Ordering::Relaxed) {
                 return ReturnValue::CONTINUE;
             }
+            // uBlock-style per-site toggle: allowlisted sites load
+            // everything (frame URL checked again below via source).
             // Source is the frame URL (first/third-party determination),
             // falling back to the request URL only when unknown.
             let frame_url = frame
@@ -266,6 +268,9 @@ wrap_resource_request_handler! {
             } else {
                 frame_url.as_str()
             };
+            if site_allowlisted(source) {
+                return ReturnValue::CONTINUE;
+            }
             let method = CefString::from(&req.method()).to_string();
             let method = if method.is_empty() { "GET" } else { method.as_str() };
 
@@ -358,7 +363,7 @@ const FLOAT_THUMB_JS: &str = r#"(() => {
 
 fn inject_page_styles(frame: &Frame, url: &str) {
     frame.execute_java_script(Some(&CefString::from(FLOAT_THUMB_JS)), None, 0);
-    if !ADBLOCK_ENABLED.load(Ordering::Relaxed) {
+    if !ADBLOCK_ENABLED.load(Ordering::Relaxed) || site_allowlisted(url) {
         return;
     }
     // Real cosmetic filtering: element-hiding rules from the loaded
@@ -382,9 +387,27 @@ fn inject_page_styles(frame: &Frame, url: &str) {
 }
 
 wrap_load_handler! {
-    struct VesperLoadHandler {}
+    struct VesperLoadHandler {
+        tab_id: String,
+    }
 
     impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            _can_go_back: ::std::os::raw::c_int,
+            _can_go_forward: ::std::os::raw::c_int,
+        ) {
+            if self.tab_id.is_empty() {
+                return;
+            }
+            send_live_event(LiveEvent::LoadingChanged {
+                tab_id: self.tab_id.clone(),
+                loading: is_loading != 0,
+            });
+        }
+
         fn on_load_start(
             &self,
             _browser: Option<&mut Browser>,

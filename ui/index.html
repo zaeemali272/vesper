@@ -10,6 +10,7 @@
     <div id="app" class="app">
       <!-- Sidebar chrome (vertical / hybrid / collapsed rail) -->
       <aside id="sidebar" class="sidebar" aria-label="Sidebar">
+        <div class="load-progress" aria-hidden="true"><div class="load-progress-fill"></div></div>
         <div class="sidebar-top">
           <button id="sidebar-collapse-btn" class="icon-btn" title="Toggle collapsed rail (Ctrl+B)" aria-label="Toggle collapsed rail">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9.5 4v16"/></svg>
@@ -88,11 +89,11 @@
         </div>
 
         <div class="sidebar-footer">
-          <div id="shield-badge" class="shield-badge" title="Ads and trackers blocked">
+          <button id="shield-badge" type="button" class="shield-badge" title="Adblock — ads and trackers blocked" aria-label="Open adblock panel">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7.5-3.7 7.5-9.5V5.2L12 2.8 4.5 5.2v6.3C4.5 17.3 12 21 12 21z"/></svg>
             <span class="shield-text"><strong id="blocked-count">0</strong> blocked</span>
             <span id="blocked-badge" class="blocked-badge hidden">0</span>
-          </div>
+          </button>
           <div class="tool-icons">
             <button id="open-bookmarks-btn" class="icon-btn" title="Saved bookmarks" aria-label="Saved bookmarks">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>
@@ -113,6 +114,7 @@
 
       <!-- Top bar chrome (horizontal / hybrid / collapsed) -->
       <header id="topbar" class="topbar" aria-label="Top bar">
+        <div class="load-progress" aria-hidden="true"><div class="load-progress-fill"></div></div>
         <div class="topbar-left">
           <button id="top-sidebar-toggle" class="icon-btn" title="Toggle sidebar layout (Ctrl+B)" aria-label="Toggle sidebar layout">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9.5 4v16"/></svg>
@@ -154,10 +156,13 @@
 
         <div class="topbar-right">
           <span id="topbar-core-status" class="core-status hidden" role="status">Core offline</span>
+          <button id="topbar-shield-btn" class="icon-btn" title="Adblock" aria-label="Open adblock panel">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7.5-3.7 7.5-9.5V5.2L12 2.8 4.5 5.2v6.3C4.5 17.3 12 21 12 21z"/></svg>
+          </button>
           <button id="topbar-new-tab" class="icon-btn" title="New tab (Ctrl+T)" aria-label="New tab">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
           </button>
-          <button id="topbar-settings-btn" class="icon-btn horiz-only" title="Settings" aria-label="Settings">
+          <button id="topbar-settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5h.1a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
           </button>
           <button id="topbar-pip" class="icon-btn wide-only" title="Mini player" aria-label="Mini player">
@@ -175,6 +180,7 @@
       <section id="drawer" class="drawer hidden" aria-label="Browser panel">
         <div class="drawer-tabs" role="tablist" aria-label="Panel">
           <button id="drawer-tab-settings" class="drawer-tab active" role="tab">Settings</button>
+          <button id="drawer-tab-adblock" class="drawer-tab" role="tab">Adblock</button>
           <button id="drawer-tab-bookmarks" class="drawer-tab" role="tab">Saved</button>
           <button id="drawer-tab-history" class="drawer-tab" role="tab">History</button>
           <button id="drawer-tab-downloads" class="drawer-tab" role="tab">Files</button>
@@ -195,7 +201,7 @@
             <div class="swatch-row" role="group" aria-label="Accent colour">
               <div id="accent-swatches" class="accent-swatches"></div>
               <label class="custom-colour" title="Custom accent colour">
-                <input id="accent-custom" type="color" value="#8fd0a8" aria-label="Custom accent colour" />
+                <input id="accent-custom" class="accent-custom-input" type="color" value="#8fd0a8" aria-label="Custom accent colour" />
               </label>
             </div>
           </div>
@@ -214,7 +220,7 @@
 
           <label class="settings-row">
             <span>Auto-hide chrome</span>
-            <select id="opt-autohide" class="select-input" aria-label="Auto-hide chrome">
+            <select id="opt-autohide" class="select-input opt-autohide-select" aria-label="Auto-hide chrome">
               <option value="none">Off</option>
               <option value="sidebar">Sidebar</option>
               <option value="topbar">Top bar</option>
@@ -233,7 +239,24 @@
           </div>
 
           <div class="settings-divider"></div>
+          <button id="btn-open-full-settings" class="action-btn">Open full settings</button>
+          <div id="settings-status" class="status-msg" role="status"></div>
+        </div>
 
+        <div id="panel-adblock" class="drawer-body hidden">
+          <div class="adblock-hero">
+            <button id="adblock-power" type="button" class="power-btn" aria-label="Toggle adblock for this site">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/></svg>
+            </button>
+            <div id="adblock-site" class="adblock-site">No site</div>
+            <div id="adblock-state" class="adblock-state">Open a website to manage adblock for it.</div>
+            <div class="adblock-count"><strong id="adblock-blocked-count">0</strong> blocked this session</div>
+            <div id="adblock-reload-note" class="adblock-reload hidden">
+              <span>Reload page to apply</span>
+              <button id="adblock-reload-btn" type="button" class="chip-btn">Reload</button>
+            </div>
+          </div>
+          <div class="settings-divider"></div>
           <label class="settings-row switch-row">
             <span>Block ads &amp; trackers</span>
             <input id="opt-adblock" class="switch" type="checkbox" checked />
@@ -246,25 +269,165 @@
             <span>Clean tracking links</span>
             <input id="opt-strip" class="switch" type="checkbox" checked />
           </label>
-
           <div class="settings-divider"></div>
-
           <div id="filter-status" class="filter-status">Filter lists: —</div>
           <button id="btn-update-filters" class="action-btn">Update filter lists</button>
-          <button id="btn-clear-data" class="action-btn danger">Clear cache &amp; cookies</button>
-          <div id="settings-status" class="status-msg" role="status"></div>
+          <div id="adblock-status" class="status-msg" role="status"></div>
         </div>
 
         <div id="panel-bookmarks" class="drawer-body hidden">
           <ul id="bookmarks-list" class="entry-list"></ul>
         </div>
         <div id="panel-history" class="drawer-body hidden">
+          <div class="history-clear-row">
+            <button id="btn-clear-history" type="button" class="action-btn danger history-clear-btn">Clear history</button>
+            <div id="history-clear-confirm" class="history-clear-confirm hidden">
+              <span>Clear all history?</span>
+              <button id="btn-clear-history-confirm" type="button" class="chip-btn danger-chip">Confirm</button>
+              <button id="btn-clear-history-cancel" type="button" class="chip-btn">Cancel</button>
+            </div>
+          </div>
           <ul id="history-list" class="entry-list"></ul>
         </div>
         <div id="panel-downloads" class="drawer-body hidden">
           <ul id="downloads-list" class="entry-list"></ul>
         </div>
       </section>
+      <!-- Full settings page (?role=settings, opened in a normal tab) -->
+      <main id="settings-page" class="settings-page" aria-label="Vesper settings">
+        <div class="settings-page-inner">
+          <h1 class="settings-title">Settings</h1>
+          <p class="settings-subtitle">Vesper preferences. Changes save automatically.</p>
+
+          <section class="settings-section">
+            <h2>Appearance</h2>
+            <div class="settings-card">
+              <div class="settings-group">
+                <div class="settings-label">Theme</div>
+                <div class="segmented" role="group" aria-label="Theme mode">
+                  <button class="segment" data-theme-mode="auto">Auto</button>
+                  <button class="segment" data-theme-mode="dark">Dark</button>
+                  <button class="segment" data-theme-mode="amoled">AMOLED</button>
+                  <button class="segment" data-theme-mode="light">Light</button>
+                </div>
+                <div class="swatch-row" role="group" aria-label="Accent colour">
+                  <div class="accent-swatches"></div>
+                  <label class="custom-colour" title="Custom accent colour">
+                    <input class="accent-custom-input" type="color" value="#8fd0a8" aria-label="Custom accent colour" />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h2>Layout</h2>
+            <div class="settings-card">
+              <div class="settings-group">
+                <div class="settings-label">Layout mode</div>
+                <div class="layout-grid" role="group" aria-label="Layout">
+                  <button class="layout-chip" data-set-layout="vertical">Vertical</button>
+                  <button class="layout-chip" data-set-layout="horizontal">Horizontal</button>
+                  <button class="layout-chip" data-set-layout="hybrid">Hybrid</button>
+                  <button class="layout-chip" data-set-layout="collapsed">Collapsed</button>
+                </div>
+              </div>
+              <label class="settings-row">
+                <span>Auto-hide chrome</span>
+                <select class="select-input opt-autohide-select" aria-label="Auto-hide chrome">
+                  <option value="none">Off</option>
+                  <option value="sidebar">Sidebar</option>
+                  <option value="topbar">Top bar</option>
+                  <option value="all">All</option>
+                  <option value="zen">Zen</option>
+                </select>
+              </label>
+              <div class="settings-row">
+                <span>Page zoom</span>
+                <div class="zoom-row">
+                  <button type="button" class="chip-btn" data-zoom="-0.5" title="Zoom out (Ctrl+-)">−</button>
+                  <button type="button" class="chip-btn" data-zoom="0" title="Reset zoom (Ctrl+0)">100%</button>
+                  <button type="button" class="chip-btn" data-zoom="0.5" title="Zoom in (Ctrl+=)">+</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h2>Privacy &amp; Adblock</h2>
+            <div class="settings-card">
+              <label class="settings-row switch-row">
+                <span>Block ads &amp; trackers</span>
+                <input id="sp-opt-adblock" class="switch" type="checkbox" checked />
+              </label>
+              <label class="settings-row switch-row">
+                <span>Force HTTPS</span>
+                <input id="sp-opt-https" class="switch" type="checkbox" checked />
+              </label>
+              <label class="settings-row switch-row">
+                <span>Clean tracking links</span>
+                <input id="sp-opt-strip" class="switch" type="checkbox" checked />
+              </label>
+              <div class="settings-divider"></div>
+              <div id="sp-filter-status" class="filter-status">Filter lists: —</div>
+              <button id="sp-btn-update-filters" class="action-btn">Update filter lists</button>
+              <div class="settings-group">
+                <div class="settings-label">Sites with adblock off</div>
+                <ul id="allowlist-list" class="allowlist-list"></ul>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h2>Data</h2>
+            <div class="settings-card">
+              <button id="sp-btn-clear-history" class="action-btn danger">Clear history</button>
+              <button id="sp-btn-clear-data" class="action-btn danger">Clear cache &amp; cookies</button>
+              <div id="sp-status" class="status-msg" role="status"></div>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h2>Extensions</h2>
+            <div class="settings-card">
+              <p class="settings-text">Vesper loads unpacked extensions. Drop an extension folder containing <code>manifest.json</code> into <code>~/.local/share/vesper/extensions/</code> and restart Vesper.</p>
+              <p class="settings-text">Chrome Web Store one-click installs are not supported in CEF, so download the extension package, unzip it, and place the folder there instead.</p>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h2>Keyboard shortcuts</h2>
+            <div class="settings-card">
+              <table class="shortcuts-table">
+                <tbody>
+                  <tr><td>New tab</td><td><kbd>Ctrl</kbd>+<kbd>T</kbd></td></tr>
+                  <tr><td>Close tab</td><td><kbd>Ctrl</kbd>+<kbd>W</kbd></td></tr>
+                  <tr><td>Reopen closed tab</td><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></td></tr>
+                  <tr><td>Next / previous tab</td><td><kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd></td></tr>
+                  <tr><td>Go to tab 1–9</td><td><kbd>Ctrl</kbd>+<kbd>1</kbd>…<kbd>9</kbd></td></tr>
+                  <tr><td>Address bar</td><td><kbd>Ctrl</kbd>+<kbd>L</kbd></td></tr>
+                  <tr><td>Find in page</td><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td></tr>
+                  <tr><td>Reload</td><td><kbd>Ctrl</kbd>+<kbd>R</kbd></td></tr>
+                  <tr><td>Back / forward</td><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>Alt</kbd>+<kbd>→</kbd></td></tr>
+                  <tr><td>Collapsed rail</td><td><kbd>Ctrl</kbd>+<kbd>B</kbd></td></tr>
+                  <tr><td>Split view</td><td><kbd>Ctrl</kbd>+<kbd>\</kbd></td></tr>
+                  <tr><td>Zoom in / out / reset</td><td><kbd>Ctrl</kbd>+<kbd>=</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd></td></tr>
+                  <tr><td>Fullscreen</td><td><kbd>F11</kbd></td></tr>
+                  <tr><td>Close panel / find</td><td><kbd>Esc</kbd></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h2>About</h2>
+            <div class="settings-card">
+              <p class="settings-text"><strong>Vesper</strong> — a fast, privacy-first browser with Zen-style layout on Chromium.</p>
+              <p class="settings-text">Built with Rust, CEF (Chromium Embedded Framework), and Brave's adblock-rust filtering engine. No telemetry.</p>
+            </div>
+          </section>
+        </div>
+      </main>
     </div>
 
     <script>window.__VESPER_TOKEN__ = "__VESPER_TOKEN__";</script>

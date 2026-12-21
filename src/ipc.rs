@@ -30,6 +30,35 @@ pub static STRIP_PARAMS_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static LIVE_PAGE_INFO: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 pub static DOWNLOADS: Mutex<Vec<DownloadEntry>> = Mutex::new(Vec::new());
 pub static FILTER_STATUS: Mutex<String> = Mutex::new(String::new());
+/// Tab ids currently loading (for spinners / progress bar in chrome).
+pub static LOADING_TABS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Per-site adblock allowlist (hosts), mirrored from persisted state so
+/// the CEF IO thread can check it without touching core state.
+pub static ADBLOCK_ALLOWLIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn host_of(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_lowercase()
+}
+
+#[cfg_attr(not(feature = "cef"), allow(dead_code))]
+pub fn site_allowlisted(url_or_host: &str) -> bool {
+    let host = host_of(url_or_host);
+    !host.is_empty()
+        && ADBLOCK_ALLOWLIST
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+            })
+            .unwrap_or(false)
+}
 
 /// The one shared privacy engine (IPC + CEF IO thread), serialized
 /// through a Mutex because adblock-rust's Engine is !Sync. Set once at
@@ -136,6 +165,10 @@ pub enum LiveEvent {
         workspace_id: String,
         url: String,
     },
+    LoadingChanged {
+        tab_id: String,
+        loading: bool,
+    },
     /// Keyboard shortcut that mutates tab state: close, cycle-next,
     /// cycle-prev, reopen, new-tab, index-0..8, toggle-split, toggle-collapsed.
     Shortcut(String),
@@ -175,6 +208,9 @@ impl AppContext {
         let privacy = Arc::new(Mutex::new(privacy));
         if let Ok(mut slot) = SHARED_PRIVACY.lock() {
             *slot = Some(Arc::clone(&privacy));
+        }
+        if let Ok(mut list) = ADBLOCK_ALLOWLIST.lock() {
+            *list = state.adblock_allowlist.clone();
         }
         Self {
             privacy,
@@ -239,6 +275,8 @@ struct StatsResponse {
     live_title: String,
     filter_status: String,
     rule_count: usize,
+    adblock_allowlist: Vec<String>,
+    loading_tabs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -410,6 +448,7 @@ fn sanitize_if_enabled(ctx: &AppContext, url: &str) -> String {
 
 fn is_blocked(ctx: &AppContext, url: &str, source: &str) -> bool {
     ADBLOCK_ENABLED.load(Ordering::Relaxed)
+        && !site_allowlisted(source)
         && ctx
             .privacy
             .lock()
@@ -541,6 +580,11 @@ pub fn dispatch_request(
                 live_title,
                 filter_status: FILTER_STATUS.lock().map(|s| s.clone()).unwrap_or_default(),
                 rule_count: ctx.privacy.lock().map(|e| e.rule_count).unwrap_or(0),
+                adblock_allowlist: ADBLOCK_ALLOWLIST
+                    .lock()
+                    .map(|l| l.clone())
+                    .unwrap_or_default(),
+                loading_tabs: LOADING_TABS.lock().map(|l| l.clone()).unwrap_or_default(),
             };
             json_ok(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()))
         }
@@ -823,6 +867,56 @@ pub fn dispatch_request(
             );
             json_ok(r#"{"cleared":true}"#.into())
         }
+        ("POST", "/api/clear-history") => {
+            {
+                let mut state = ctx.state.lock().expect("state lock poisoned");
+                state.history.clear();
+                persist_session(ctx, &state);
+            }
+            ctx.bump();
+            json_ok(r#"{"cleared":true}"#.into())
+        }
+        ("POST", "/api/adblock") => {
+            #[derive(Deserialize)]
+            struct AdblockRequest {
+                #[serde(default)]
+                action: String,
+                #[serde(default)]
+                host: String,
+            }
+            let Ok(req) = serde_json::from_str::<AdblockRequest>(body) else {
+                return bad_request();
+            };
+            let host = host_of(&req.host);
+            if host.is_empty() {
+                return bad_request();
+            }
+            let allowlist = {
+                let mut state = ctx.state.lock().expect("state lock poisoned");
+                match req.action.as_str() {
+                    "allow" => {
+                        if !state.adblock_allowlist.contains(&host) {
+                            state.adblock_allowlist.push(host.clone());
+                        }
+                    }
+                    "block" => state.adblock_allowlist.retain(|h| h != &host),
+                    _ => {
+                        if state.adblock_allowlist.contains(&host) {
+                            state.adblock_allowlist.retain(|h| h != &host);
+                        } else {
+                            state.adblock_allowlist.push(host.clone());
+                        }
+                    }
+                }
+                persist_session(ctx, &state);
+                state.adblock_allowlist.clone()
+            };
+            if let Ok(mut list) = ADBLOCK_ALLOWLIST.lock() {
+                *list = allowlist.clone();
+            }
+            ctx.bump();
+            json_ok(serde_json::json!({ "adblock_allowlist": allowlist }).to_string())
+        }
         ("POST", "/api/update-filters") => {
             spawn_filter_update(ctx);
             json_ok(r#"{"started":true}"#.into())
@@ -1026,6 +1120,17 @@ fn spawn_filter_update(ctx: &AppContext) {
 /// Apply a live event from CEF to core state and forward any UI commands.
 fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
     match event {
+        LiveEvent::LoadingChanged { tab_id, loading } => {
+            if let Ok(mut tabs) = LOADING_TABS.lock() {
+                if loading {
+                    if !tabs.contains(&tab_id) {
+                        tabs.push(tab_id);
+                    }
+                } else {
+                    tabs.retain(|t| t != &tab_id);
+                }
+            }
+        }
         LiveEvent::UrlChanged { tab_id, url } => {
             let is_active = {
                 let mut state = ctx.state.lock().expect("state lock poisoned");

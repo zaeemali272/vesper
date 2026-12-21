@@ -9,7 +9,7 @@
 const LAYOUT_MODES = ["vertical", "horizontal", "hybrid", "collapsed"];
 const queryParams = new URLSearchParams(window.location.search);
 const roleParam = queryParams.get("role");
-const role = ["topbar", "drawer", "hover"].includes(roleParam) ? roleParam : "sidebar";
+const role = ["topbar", "drawer", "hover", "settings"].includes(roleParam) ? roleParam : "sidebar";
 if (role === "hover") {
   // Invisible edge strip: touching it reveals the auto-hidden bar.
   document.documentElement.style.background = "transparent";
@@ -74,6 +74,14 @@ const state = {
   themeMode: "dark",
   accent: "#8fd0a8",
   findOpen: false,
+  allowlist: [],
+  loadingTabs: new Set(),
+  optimisticLoading: new Set(),
+  closedTabIds: new Set(),
+  optimisticActiveId: null,
+  optimisticTabs: [],
+  statsLoaded: false,
+  stateLoaded: false,
   editingSpaceId: null,
   hovering: false,
   coreOnline: null,
@@ -129,7 +137,10 @@ function activeWorkspace() {
 function activeTab() {
   const ws = activeWorkspace();
   if (!ws) return null;
-  return ws.tabs.find((t) => t.id === ws.active_tab_id) || ws.tabs[0] || null;
+  const wanted = state.optimisticActiveId || ws.active_tab_id;
+  return ws.tabs.find((t) => t.id === wanted && !state.closedTabIds.has(t.id))
+    || ws.tabs.find((t) => !state.closedTabIds.has(t.id))
+    || null;
 }
 function hostOf(url) {
   try {
@@ -180,11 +191,19 @@ function normalizeUrl(raw) {
   return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
 }
 
-function faviconNode(url, title) {
+function faviconNode(url, title, isLoading = false) {
   const wrap = document.createElement("span");
   wrap.className = "tab-favicon";
   wrap.setAttribute("aria-hidden", "true");
   const host = hostOf(url);
+  if (isLoading) {
+    wrap.classList.add("loading");
+    const spinner = document.createElement("span");
+    spinner.className = "tab-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    wrap.appendChild(spinner);
+    return wrap;
+  }
   const letter = (title || host || "?").trim().slice(0, 1).toUpperCase() || "?";
   wrap.textContent = letter;
   if (host && host !== "127.0.0.1" && host !== "localhost") {
@@ -254,6 +273,27 @@ async function syncState() {
       applyTheme();
     }
     state.workspaces = s.workspaces || [];
+    {
+      const present = new Set();
+      for (const ws of state.workspaces) {
+        ws.tabs = (ws.tabs || []).filter((t) => !state.closedTabIds.has(t.id));
+        for (const t of ws.tabs) present.add(t.id);
+      }
+      // Poll confirms absence -> forget the id. If core still returns
+      // it (POST not landed yet), keep filtering it out locally.
+      for (const id of [...state.closedTabIds]) {
+        const inCore = (s.workspaces || []).some((ws) => (ws.tabs || []).some((t) => t.id === id));
+        if (!inCore) state.closedTabIds.delete(id);
+      }
+      const activeWs = state.workspaces.find((w) => w.id === s.active_workspace_id);
+      if (state.optimisticActiveId && activeWs
+          && activeWs.active_tab_id === state.optimisticActiveId) {
+        state.optimisticActiveId = null;
+      }
+      state.optimisticTabs = state.optimisticTabs.filter(
+        (t) => !present.has(t.id) && Date.now() - t.createdAt < 5000,
+      );
+    }
     state.activeWorkspaceId = s.active_workspace_id || "";
     state.splitTabIds = s.split_tab_ids || null;
     state.bookmarks = s.bookmarks || [];
@@ -262,6 +302,7 @@ async function syncState() {
     state.layout = LAYOUT_MODES.includes(s.layout) ? s.layout : "vertical";
     state.autoHide = s.auto_hide || "none";
     document.body.classList.remove("loading");
+    state.stateLoaded = true;
     renderChrome();
   } catch {
     setCoreOnline(false);
@@ -277,8 +318,25 @@ async function syncStats() {
     state.liveUrl = data.live_url || "";
     state.liveTitle = data.live_title || "";
     state.downloads = data.downloads || [];
+    state.allowlist = Array.isArray(data.adblock_allowlist) ? data.adblock_allowlist : [];
+    const nextLoading = new Set(Array.isArray(data.loading_tabs) ? data.loading_tabs : []);
+    const loadingChanged = nextLoading.size !== state.loadingTabs.size
+      || [...nextLoading].some((id) => !state.loadingTabs.has(id));
+    state.loadingTabs = nextLoading;
+    for (const id of [...state.optimisticLoading]) {
+      if (nextLoading.has(id)) state.optimisticLoading.delete(id);
+    }
+    state.statsLoaded = true;
+    if (loadingChanged) {
+      signatures.delete("tabs");
+      signatures.delete("tabs-top");
+      renderTabs();
+    }
+    renderLoadingState();
     if (state.blocked !== data.blocked_count) {
+      const increased = (data.blocked_count || 0) > state.blocked;
       state.blocked = data.blocked_count || 0;
+      if (increased) pulseBlockedBadge();
       el("blocked-count").textContent = String(state.blocked);
       const badge = el("blocked-badge");
       badge.textContent = state.blocked > 99 ? "99+" : String(state.blocked);
@@ -288,12 +346,18 @@ async function syncStats() {
     syncToggle("opt-adblock", data.adblock_enabled);
     syncToggle("opt-https", data.https_only);
     syncToggle("opt-strip", data.strip_params);
+    syncToggle("sp-opt-adblock", data.adblock_enabled);
+    syncToggle("sp-opt-https", data.https_only);
+    syncToggle("sp-opt-strip", data.strip_params);
     const filterText = data.filter_status
       ? `Filter lists: ${data.filter_status} · ${Number(data.rule_count || 0).toLocaleString()} rules`
       : `Filter lists: ${Number(data.rule_count || 0).toLocaleString()} rules loaded`;
-    if (el("filter-status").textContent !== filterText) {
-      el("filter-status").textContent = filterText;
+    for (const id of ["filter-status", "sp-filter-status"]) {
+      const node = el(id);
+      if (node && node.textContent !== filterText) node.textContent = filterText;
     }
+    renderAdblockPanel();
+    renderAllowlist();
     renderDownloads();
     syncUrlInputs();
     syncBookmarkButtons();
@@ -377,10 +441,11 @@ function renderThemeControls() {
   document.querySelectorAll(".swatch").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.accent === accent);
   });
-  const custom = el("accent-custom");
-  if (custom && document.activeElement !== custom && /^#[0-9a-f]{6}$/i.test(accent)) {
-    custom.value = accent;
-  }
+  document.querySelectorAll(".accent-custom-input").forEach((custom) => {
+    if (document.activeElement !== custom && /^#[0-9a-f]{6}$/i.test(accent)) {
+      custom.value = accent;
+    }
+  });
 }
 
 async function setTheme(mode, accent) {
@@ -396,13 +461,92 @@ darkSchemeQuery.addEventListener?.("change", () => {
 });
 
 async function navigate(rawUrl) {
+  const tab = activeTab();
+  if (tab) {
+    state.optimisticLoading.add(tab.id);
+    signatures.delete("tabs");
+    signatures.delete("tabs-top");
+    renderTabs();
+    renderLoadingState();
+  }
   await post("/api/navigate", { url: normalizeUrl(rawUrl) });
   syncState();
+  syncStats();
 }
 
 async function tabAction(action, extra = {}) {
   await post("/api/tabs", { action, ...extra });
-  syncState();
+  await syncState();
+}
+
+function optimisticActivate(tabId) {
+  state.optimisticActiveId = tabId;
+  signatures.delete("tabs");
+  signatures.delete("tabs-top");
+  renderTabs();
+  syncUrlInputs();
+}
+
+function optimisticClose(tabId) {
+  const ws = activeWorkspace();
+  if (!ws) return;
+  const visibleTabs = ws.tabs.filter((t) => !state.closedTabIds.has(t.id));
+  const index = visibleTabs.findIndex((t) => t.id === tabId);
+  state.closedTabIds.add(tabId);
+  state.optimisticTabs = state.optimisticTabs.filter((t) => t.id !== tabId);
+  state.optimisticLoading.delete(tabId);
+  // Fade the row out immediately (max 120ms, non-blocking), then
+  // re-render without it and mark the neighbour active instantly.
+  document.querySelectorAll(`[data-focus-key="tab:${CSS.escape(tabId)}"], [data-focus-key="tab-top:${CSS.escape(tabId)}"]`)
+    .forEach((node) => node.classList.add("tab-closing"));
+  const wasActive = (state.optimisticActiveId || ws.active_tab_id) === tabId;
+  if (wasActive) {
+    const remaining = visibleTabs.filter((t) => t.id !== tabId);
+    const neighbour = remaining[Math.min(index, remaining.length - 1)];
+    state.optimisticActiveId = neighbour ? neighbour.id : null;
+  }
+  setTimeout(() => {
+    signatures.delete("tabs");
+    signatures.delete("tabs-top");
+    renderTabs();
+    syncUrlInputs();
+    renderLoadingState();
+  }, 110);
+}
+
+async function closeTab(tabId) {
+  optimisticClose(tabId);
+  await post("/api/tabs", { action: "close", tab_id: tabId });
+  await syncState();
+}
+
+async function activateTab(tabId) {
+  optimisticActivate(tabId);
+  await post("/api/tabs", { action: "activate", tab_id: tabId });
+  await syncState();
+}
+
+let optimisticSeq = 0;
+async function createTabOptimistic(url, title) {
+  const tempId = `optimistic-${Date.now()}-${++optimisticSeq}`;
+  state.optimisticTabs.push({
+    id: tempId, url, title: title || hostOf(url) || "New Tab",
+    workspaceId: state.activeWorkspaceId, createdAt: Date.now(),
+  });
+  state.optimisticLoading.add(tempId);
+  state.optimisticActiveId = tempId;
+  signatures.delete("tabs");
+  signatures.delete("tabs-top");
+  renderTabs();
+  renderLoadingState();
+  await post("/api/tabs", { action: "create", url, title });
+  await syncState();
+  state.optimisticTabs = state.optimisticTabs.filter((t) => t.id !== tempId);
+  state.optimisticLoading.delete(tempId);
+  if (state.optimisticActiveId === tempId) state.optimisticActiveId = null;
+  signatures.delete("tabs");
+  signatures.delete("tabs-top");
+  renderTabs();
 }
 
 async function setLayout(mode) {
@@ -415,7 +559,7 @@ async function setLayout(mode) {
 }
 
 function newTab() {
-  tabAction("create", { url: "https://duckduckgo.com", title: "New Tab" })
+  createTabOptimistic("https://duckduckgo.com", "New Tab")
     .then(() => focusUrlInput());
 }
 
@@ -434,10 +578,11 @@ function renderChrome() {
   document.body.dataset.layout = state.layout;
   document.body.dataset.autohide = state.autoHide;
   renderLayoutChips();
-  const autohideSelect = el("opt-autohide");
-  if (document.activeElement !== autohideSelect && autohideSelect.value !== state.autoHide) {
-    autohideSelect.value = state.autoHide;
-  }
+  document.querySelectorAll(".opt-autohide-select").forEach((select) => {
+    if (document.activeElement !== select && select.value !== state.autoHide) {
+      select.value = state.autoHide;
+    }
+  });
   renderPinned();
   renderSpaces();
   renderTabs();
@@ -484,7 +629,7 @@ function renderPinned() {
       label.textContent = site.title || hostOf(site.url) || site.url;
       btn.appendChild(label);
       btn.addEventListener("click", () =>
-        tabAction("create", { url: site.url, title: site.title || "" }));
+        createTabOptimistic(site.url, site.title || ""));
       btn.addEventListener("auxclick", async (e) => {
         if (e.button !== 1) return;
         e.preventDefault();
@@ -586,28 +731,34 @@ function startRenameSpace(btn, workspace) {
 
 function tabData() {
   const ws = activeWorkspace();
+  const baseTabs = ws ? ws.tabs.filter((t) => !state.closedTabIds.has(t.id)) : [];
+  const extra = state.optimisticTabs
+    .filter((t) => t.workspaceId === state.activeWorkspaceId)
+    .map((t) => ({ id: t.id, title: t.title, url: t.url, pinned: false, sleeping: false }));
   return {
-    tabs: ws ? ws.tabs : [],
-    activeId: ws ? ws.active_tab_id : null,
+    tabs: [...baseTabs, ...extra],
+    activeId: state.optimisticActiveId || (ws ? ws.active_tab_id : null),
     split: state.splitTabIds,
+    loading: [...state.loadingTabs, ...state.optimisticLoading].sort(),
   };
 }
 
 function renderTabs() {
-  const { tabs, activeId, split } = tabData();
+  const { tabs, activeId, split, loading } = tabData();
+  const loadingSet = new Set(loading);
   const inSplit = (id) => Array.isArray(split) && split.includes(id);
 
-  const sidebarChanged = renderList(el("tab-list"), "tabs", { tabs, activeId, split }, () =>
+  const sidebarChanged = renderList(el("tab-list"), "tabs", { tabs, activeId, split, loading }, () =>
     tabs.map((tab) => {
       const li = document.createElement("li");
-      li.className = "tab-item"
+      li.className = "tab-item tab-enter"
         + (tab.id === activeId ? " active" : "")
         + (tab.sleeping ? " sleeping" : "")
         + (inSplit(tab.id) ? " in-split" : "");
       li.title = `${displayTitle(tab)}\n${tab.url}`;
       li.tabIndex = 0;
       li.dataset.focusKey = `tab:${tab.id}`;
-      li.appendChild(faviconNode(tab.url, displayTitle(tab)));
+      li.appendChild(faviconNode(tab.url, displayTitle(tab), loadingSet.has(tab.id)));
       const title = document.createElement("span");
       title.className = "tab-title";
       title.textContent = displayTitle(tab);
@@ -632,37 +783,37 @@ function renderTabs() {
       closeBtn.innerHTML = ICONS.close;
       closeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        tabAction("close", { tab_id: tab.id });
+        closeTab(tab.id);
       });
       actions.append(splitBtn, closeBtn);
       li.appendChild(actions);
 
       li.addEventListener("click", () => {
-        if (tab.id !== activeId) tabAction("activate", { tab_id: tab.id });
+        if (tab.id !== activeId) activateTab(tab.id);
       });
       li.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          tabAction("activate", { tab_id: tab.id });
+          activateTab(tab.id);
         }
       });
       li.addEventListener("auxclick", (e) => {
         if (e.button !== 1) return;
         e.preventDefault();
-        tabAction("close", { tab_id: tab.id });
+        closeTab(tab.id);
       });
       return li;
     }));
 
-  const topbarChanged = renderList(el("topbar-tabs"), "tabs-top", { tabs, activeId, split }, () =>
+  const topbarChanged = renderList(el("topbar-tabs"), "tabs-top", { tabs, activeId, split, loading }, () =>
     tabs.map((tab) => {
       const btn = document.createElement("button");
-      btn.className = "topbar-tab"
+      btn.className = "topbar-tab tab-enter"
         + (tab.id === activeId ? " active" : "")
         + (inSplit(tab.id) ? " in-split" : "");
       btn.title = `${displayTitle(tab)}\n${tab.url}`;
       btn.dataset.focusKey = `tab-top:${tab.id}`;
-      btn.appendChild(faviconNode(tab.url, displayTitle(tab)));
+      btn.appendChild(faviconNode(tab.url, displayTitle(tab), loadingSet.has(tab.id)));
       const title = document.createElement("span");
       title.className = "tab-title";
       title.textContent = displayTitle(tab);
@@ -673,16 +824,16 @@ function renderTabs() {
       closeBtn.innerHTML = ICONS.close;
       closeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        tabAction("close", { tab_id: tab.id });
+        closeTab(tab.id);
       });
       btn.appendChild(closeBtn);
       btn.addEventListener("click", () => {
-        if (tab.id !== activeId) tabAction("activate", { tab_id: tab.id });
+        if (tab.id !== activeId) activateTab(tab.id);
       });
       btn.addEventListener("auxclick", (e) => {
         if (e.button !== 1) return;
         e.preventDefault();
-        tabAction("close", { tab_id: tab.id });
+        closeTab(tab.id);
       });
       return btn;
     }));
@@ -730,7 +881,20 @@ function entryItem({ title, sub, meta, metaDone, url, staticItem }) {
   return li;
 }
 
+function skeletonRows(count = 4) {
+  return Array.from({ length: count }, (_, i) => {
+    const li = document.createElement("li");
+    li.className = `skeleton-row${i % 2 ? " short" : ""}`;
+    li.setAttribute("aria-hidden", "true");
+    return li;
+  });
+}
+
 function renderBookmarks() {
+  if (!state.stateLoaded) {
+    renderList(el("bookmarks-list"), "bookmarks-skeleton", "pending", () => skeletonRows());
+    return;
+  }
   renderList(el("bookmarks-list"), "bookmarks", state.bookmarks, () =>
     state.bookmarks.length === 0
       ? [emptyState("No bookmarks yet")]
@@ -742,6 +906,10 @@ function renderBookmarks() {
 }
 
 function renderHistory() {
+  if (!state.stateLoaded) {
+    renderList(el("history-list"), "history-skeleton", "pending", () => skeletonRows(5));
+    return;
+  }
   renderList(el("history-list"), "history", state.history, () =>
     state.history.length === 0
       ? [emptyState("No history yet")]
@@ -753,6 +921,10 @@ function renderHistory() {
 }
 
 function renderDownloads() {
+  if (!state.statsLoaded) {
+    renderList(el("downloads-list"), "downloads-skeleton", "pending", () => skeletonRows(3));
+    return;
+  }
   renderList(el("downloads-list"), "downloads", state.downloads, () =>
     state.downloads.length === 0
       ? [emptyState("No downloads yet")]
@@ -777,9 +949,15 @@ function showDrawerPanel(panel) {
   state.drawerPanel = panel;
   state.drawerOpen = true;
   drawerEl.classList.remove("hidden");
-  for (const name of ["settings", "bookmarks", "history", "downloads"]) {
+  for (const name of ["settings", "adblock", "bookmarks", "history", "downloads"]) {
     el(`drawer-tab-${name}`).classList.toggle("active", name === panel);
     el(`panel-${name}`).classList.toggle("hidden", name !== panel);
+  }
+  const panelEl = el(`panel-${panel}`);
+  if (panelEl) {
+    panelEl.classList.remove("panel-enter");
+    void panelEl.offsetWidth; // restart the entry animation
+    panelEl.classList.add("panel-enter");
   }
   syncStats();
 }
@@ -874,10 +1052,10 @@ el("topbar-url-form").addEventListener("submit", (e) => {
 const navAction = (action) => post("/api/nav-action", { action });
 el("nav-back").addEventListener("click", () => navAction("back"));
 el("nav-forward").addEventListener("click", () => navAction("forward"));
-el("nav-reload").addEventListener("click", () => navAction("reload"));
+el("nav-reload").addEventListener("click", () => navAction(activeTabLoading() ? "stop" : "reload"));
 el("top-back").addEventListener("click", () => navAction("back"));
 el("top-forward").addEventListener("click", () => navAction("forward"));
-el("top-reload").addEventListener("click", () => navAction("reload"));
+el("top-reload").addEventListener("click", () => navAction(activeTabLoading() ? "stop" : "reload"));
 el("pip-btn").addEventListener("click", () => post("/api/window-action", { action: "pip" }));
 el("topbar-pip").addEventListener("click", () => post("/api/window-action", { action: "pip" }));
 el("fs-btn").addEventListener("click", () => post("/api/window-action", { action: "fullscreen" }));
@@ -913,17 +1091,25 @@ async function toggleBookmark() {
   if (!url) return;
   const title = state.liveTitle || (tab ? displayTitle(tab) : url);
   await post("/api/bookmark", { url, title });
+  for (const id of ["bookmark-btn", "topbar-bookmark-btn"]) {
+    const btn = el(id);
+    btn.classList.remove("pop");
+    void btn.offsetWidth;
+    btn.classList.add("pop");
+  }
   syncState();
 }
 el("bookmark-btn").addEventListener("click", toggleBookmark);
 el("topbar-bookmark-btn").addEventListener("click", toggleBookmark);
 
 el("open-settings-btn").addEventListener("click", () => toggleDrawer("settings"));
+el("shield-badge").addEventListener("click", () => toggleDrawer("adblock"));
+el("topbar-shield-btn").addEventListener("click", () => toggleDrawer("adblock"));
 el("topbar-settings-btn").addEventListener("click", () => toggleDrawer("settings"));
 el("open-bookmarks-btn").addEventListener("click", () => toggleDrawer("bookmarks"));
 el("open-downloads-btn").addEventListener("click", () => toggleDrawer("downloads"));
 el("open-history-btn").addEventListener("click", () => toggleDrawer("history"));
-for (const name of ["settings", "bookmarks", "history", "downloads"]) {
+for (const name of ["settings", "adblock", "bookmarks", "history", "downloads"]) {
   el(`drawer-tab-${name}`).addEventListener("click", () => showDrawerPanel(name));
 }
 el("drawer-close").addEventListener("click", closeDrawer);
@@ -932,48 +1118,67 @@ document.querySelectorAll("[data-set-layout]").forEach((btn) => {
   btn.addEventListener("click", () => setLayout(btn.dataset.setLayout));
 });
 
-el("opt-autohide").addEventListener("change", async (e) => {
-  state.autoHide = e.target.value;
-  document.body.dataset.autohide = state.autoHide;
-  await post("/api/autohide", { mode: state.autoHide });
-  syncState();
+document.querySelectorAll(".opt-autohide-select").forEach((select) => {
+  select.addEventListener("change", async (e) => {
+    state.autoHide = e.target.value;
+    document.body.dataset.autohide = state.autoHide;
+    await post("/api/autohide", { mode: state.autoHide });
+    syncState();
+  });
 });
 
 el("zoom-in").addEventListener("click", () => post("/api/zoom", { level: 0.5 }));
 el("zoom-out").addEventListener("click", () => post("/api/zoom", { level: -0.5 }));
 el("zoom-reset").addEventListener("click", () => post("/api/zoom", { level: 0 }));
+document.querySelectorAll("[data-zoom]").forEach((btn) => {
+  btn.addEventListener("click", () => post("/api/zoom", { level: Number(btn.dataset.zoom) }));
+});
 
-async function savePrivacySettings() {
-  await post("/api/privacy", {
-    adblock_enabled: el("opt-adblock").checked,
-    https_only: el("opt-https").checked,
-    strip_params: el("opt-strip").checked,
-  });
+async function savePrivacySettings(sourcePrefix = "") {
+  const read = (name) => el(`${sourcePrefix}opt-${name}`).checked;
+  const values = {
+    adblock_enabled: read("adblock"),
+    https_only: read("https"),
+    strip_params: read("strip"),
+  };
+  for (const prefix of ["", "sp-"]) {
+    el(`${prefix}opt-adblock`).checked = values.adblock_enabled;
+    el(`${prefix}opt-https`).checked = values.https_only;
+    el(`${prefix}opt-strip`).checked = values.strip_params;
+  }
+  await post("/api/privacy", values);
   statusMsgEl.textContent = "Settings saved.";
+  const adblockStatus = el("adblock-status");
+  if (adblockStatus) adblockStatus.textContent = "Settings saved.";
 }
 for (const id of ["opt-adblock", "opt-https", "opt-strip"]) {
-  el(id).addEventListener("change", savePrivacySettings);
+  el(id).addEventListener("change", () => savePrivacySettings(""));
+}
+for (const id of ["sp-opt-adblock", "sp-opt-https", "sp-opt-strip"]) {
+  el(id).addEventListener("change", () => savePrivacySettings("sp-"));
 }
 
-el("btn-clear-data").addEventListener("click", async () => {
+async function clearData(statusEl) {
   await post("/api/clear-data", { cache: true, cookies: true });
-  statusMsgEl.textContent = "Cache, cookies, and history cleared.";
+  if (statusEl) statusEl.textContent = "Cache, cookies, and history cleared.";
   syncState();
   syncStats();
-});
+}
+el("sp-btn-clear-data").addEventListener("click", () => clearData(el("sp-status")));
 
-el("btn-update-filters").addEventListener("click", async () => {
-  statusMsgEl.textContent = "Updating filter lists…";
+async function updateFilters(statusEl) {
+  if (statusEl) statusEl.textContent = "Updating filter lists…";
   await post("/api/update-filters", {});
   setTimeout(syncStats, 1500);
-});
+}
+el("btn-update-filters").addEventListener("click", () => updateFilters(el("adblock-status")));
+el("sp-btn-update-filters").addEventListener("click", () => updateFilters(el("sp-status")));
 
 /* ---------------- theme controls ---------------- */
 document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
   btn.addEventListener("click", () => setTheme(btn.dataset.themeMode, state.accent));
 });
-{
-  const swatchesEl = el("accent-swatches");
+document.querySelectorAll(".accent-swatches").forEach((swatchesEl) => {
   for (const accent of ACCENT_SWATCHES) {
     const btn = document.createElement("button");
     btn.className = "swatch";
@@ -984,14 +1189,181 @@ document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
     btn.addEventListener("click", () => setTheme(state.themeMode, accent));
     swatchesEl.appendChild(btn);
   }
+});
+document.querySelectorAll(".accent-custom-input").forEach((input) => {
+  input.addEventListener("input", (e) => {
+    state.accent = safeAccent(e.target.value);
+    applyTheme();
+  });
+  input.addEventListener("change", (e) => {
+    setTheme(state.themeMode, e.target.value);
+  });
+});
+
+
+/* ---------------- adblock panel ---------------- */
+function currentSiteHost() {
+  const tab = activeTab();
+  const url = state.liveUrl || (tab ? tab.url : "");
+  const host = hostOf(url);
+  if (!host || host === "127.0.0.1" || host === "localhost") return "";
+  return host.toLowerCase();
 }
-el("accent-custom").addEventListener("input", (e) => {
-  state.accent = safeAccent(e.target.value);
-  applyTheme();
+
+function isAllowlisted(host) {
+  return state.allowlist.some((entry) => {
+    const e = String(entry).toLowerCase();
+    return host === e || host.endsWith(`.${e}`);
+  });
+}
+
+function renderAdblockPanel() {
+  const host = currentSiteHost();
+  const power = el("adblock-power");
+  const siteEl = el("adblock-site");
+  const stateEl = el("adblock-state");
+  el("adblock-blocked-count").textContent = String(state.blocked || 0);
+  if (!host) {
+    power.disabled = true;
+    power.classList.add("off");
+    siteEl.textContent = "No site";
+    stateEl.textContent = "Open a website to manage adblock for it.";
+    return;
+  }
+  power.disabled = false;
+  const off = isAllowlisted(host);
+  power.classList.toggle("off", off);
+  power.title = off ? `Turn adblock on for ${host}` : `Turn adblock off for ${host}`;
+  siteEl.textContent = host;
+  stateEl.textContent = off
+    ? "Adblock is off for this site."
+    : "Adblock is on for this site.";
+}
+
+el("adblock-power").addEventListener("click", async () => {
+  const host = currentSiteHost();
+  if (!host) return;
+  const wasOff = isAllowlisted(host);
+  // Optimistic flip; stats poll reconciles with core truth.
+  state.allowlist = wasOff
+    ? state.allowlist.filter((e) => !(host === e || host.endsWith(`.${e}`)))
+    : [...state.allowlist, host];
+  renderAdblockPanel();
+  renderAllowlist();
+  el("adblock-reload-note").classList.remove("hidden");
+  await post("/api/adblock", { action: "toggle", host });
+  syncStats();
 });
-el("accent-custom").addEventListener("change", (e) => {
-  setTheme(state.themeMode, e.target.value);
+el("adblock-reload-btn").addEventListener("click", async () => {
+  el("adblock-reload-note").classList.add("hidden");
+  await navAction("reload");
 });
+
+function renderAllowlist() {
+  const list = el("allowlist-list");
+  if (!list) return;
+  renderList(list, "allowlist", state.allowlist, () =>
+    state.allowlist.length === 0
+      ? [emptyState("No sites — adblock is on everywhere")]
+      : state.allowlist.map((host) => {
+          const li = document.createElement("li");
+          li.className = "allowlist-item";
+          const name = document.createElement("span");
+          name.className = "allowlist-host";
+          name.textContent = host;
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "chip-btn";
+          remove.textContent = "Remove";
+          remove.title = `Turn adblock back on for ${host}`;
+          remove.addEventListener("click", async () => {
+            state.allowlist = state.allowlist.filter((e) => e !== host);
+            renderAllowlist();
+            renderAdblockPanel();
+            await post("/api/adblock", { action: "block", host });
+            syncStats();
+          });
+          li.append(name, remove);
+          return li;
+        }));
+}
+
+/* ---------------- history clear ---------------- */
+async function clearHistory() {
+  state.history = [];
+  signatures.delete("history");
+  renderHistory();
+  await post("/api/clear-history", {});
+  syncState();
+}
+el("btn-clear-history").addEventListener("click", () => {
+  el("btn-clear-history").classList.add("hidden");
+  el("history-clear-confirm").classList.remove("hidden");
+});
+el("btn-clear-history-cancel").addEventListener("click", () => {
+  el("history-clear-confirm").classList.add("hidden");
+  el("btn-clear-history").classList.remove("hidden");
+});
+el("btn-clear-history-confirm").addEventListener("click", async () => {
+  el("history-clear-confirm").classList.add("hidden");
+  el("btn-clear-history").classList.remove("hidden");
+  await clearHistory();
+});
+el("sp-btn-clear-history").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  if (btn.dataset.confirming !== "1") {
+    btn.dataset.confirming = "1";
+    btn.textContent = "Clear all history? Click again to confirm";
+    setTimeout(() => {
+      btn.dataset.confirming = "";
+      btn.textContent = "Clear history";
+    }, 4000);
+    return;
+  }
+  btn.dataset.confirming = "";
+  btn.textContent = "Clear history";
+  await clearHistory();
+  el("sp-status").textContent = "History cleared.";
+});
+
+/* ---------------- full settings page ---------------- */
+el("btn-open-full-settings").addEventListener("click", async () => {
+  await createTabOptimistic("http://127.0.0.1:7879/?role=settings", "Settings");
+  closeDrawer();
+});
+
+/* ---------------- loading feedback ---------------- */
+function activeTabLoading() {
+  const tab = activeTab();
+  if (tab && (state.loadingTabs.has(tab.id) || state.optimisticLoading.has(tab.id))) return true;
+  return !!state.optimisticActiveId && state.optimisticLoading.has(state.optimisticActiveId);
+}
+
+const RELOAD_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v5h-5"/></svg>';
+const STOP_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+let lastLoadingShown = null;
+function renderLoadingState() {
+  const loading = activeTabLoading();
+  if (loading === lastLoadingShown) return;
+  lastLoadingShown = loading;
+  document.body.classList.toggle("page-loading", loading);
+  for (const id of ["nav-reload", "top-reload"]) {
+    const btn = el(id);
+    btn.innerHTML = loading ? STOP_ICON : RELOAD_ICON;
+    btn.title = loading ? "Stop loading (Esc)" : "Reload (Ctrl+R)";
+    btn.setAttribute("aria-label", loading ? "Stop loading" : "Reload");
+  }
+}
+
+function pulseBlockedBadge() {
+  for (const id of ["blocked-badge", "shield-badge"]) {
+    const node = el(id);
+    if (!node) continue;
+    node.classList.remove("pulse");
+    void node.offsetWidth;
+    node.classList.add("pulse");
+  }
+}
 
 /* ---------------- auto-hide hover ---------------- */
 let hoverCloseTimer = null;
@@ -999,7 +1371,7 @@ function hoverPanel() {
   return role === "topbar" ? "topbar" : "sidebar";
 }
 function hoverRelevant() {
-  if (role === "drawer") return false;
+  if (role === "drawer" || role === "settings") return false;
   const mode = state.autoHide;
   return mode === "all" || mode === "zen" || mode === hoverPanel();
 }
@@ -1011,7 +1383,7 @@ function maybePostHoverClose() {
   if (!hoverRelevant() || state.hovering || state.drawerOpen || urlInputFocused()) return;
   post("/api/hover-reveal", { panel: hoverPanel(), open: false });
 }
-const hoverTarget = role === "topbar" ? topbarEl : role === "drawer" ? drawerEl : sidebarEl;
+const hoverTarget = role === "topbar" ? topbarEl : role === "drawer" ? drawerEl : role === "settings" ? el("settings-page") : sidebarEl;
 hoverTarget.addEventListener("mouseenter", () => {
   state.hovering = true;
   clearTimeout(hoverCloseTimer);
@@ -1054,7 +1426,7 @@ window.addEventListener("keydown", (e) => {
   } else if (key === "w") {
     e.preventDefault();
     const tab = activeTab();
-    if (tab) tabAction("close", { tab_id: tab.id });
+    if (tab) closeTab(tab.id);
   } else if (key === "tab") {
     e.preventDefault();
     tabAction(e.shiftKey ? "cycle-prev" : "cycle-next");
@@ -1072,7 +1444,7 @@ window.addEventListener("keydown", (e) => {
     const ws = activeWorkspace();
     if (!ws || ws.tabs.length === 0) return;
     const index = key === "9" ? ws.tabs.length - 1 : Math.min(Number(key) - 1, ws.tabs.length - 1);
-    tabAction("activate", { tab_id: ws.tabs[index].id });
+    activateTab(ws.tabs[index].id);
   }
 });
 
@@ -1081,7 +1453,7 @@ applyTheme();
 if (role === "drawer") {
   const panel = queryParams.get("panel");
   showDrawerPanel(
-    ["settings", "bookmarks", "history", "downloads"].includes(panel) ? panel : "settings",
+    ["settings", "adblock", "bookmarks", "history", "downloads"].includes(panel) ? panel : "settings",
   );
 }
 
@@ -1092,7 +1464,8 @@ async function pollState() {
 }
 async function pollStats() {
   await syncStats();
-  setTimeout(pollStats, 2000);
+  const busy = state.loadingTabs.size > 0 || state.optimisticLoading.size > 0;
+  setTimeout(pollStats, busy ? 500 : 2000);
 }
 pollState();
 pollStats();

@@ -77,6 +77,9 @@ pub struct BrowserState {
     pub theme_mode: String,
     #[serde(default = "default_accent")]
     pub accent: String,
+    /// Hosts where adblocking is disabled (uBlock-style per-site toggle).
+    #[serde(default)]
+    pub adblock_allowlist: Vec<String>,
     pub next_tab_seq: usize,
 }
 
@@ -143,6 +146,7 @@ impl Default for BrowserState {
             closed_tabs: vec![],
             theme_mode: default_theme_mode(),
             accent: default_accent(),
+            adblock_allowlist: vec![],
             next_tab_seq: 2,
         }
     }
