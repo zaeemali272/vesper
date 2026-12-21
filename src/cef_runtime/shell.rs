@@ -10,8 +10,8 @@ use std::sync::Mutex;
 
 use cef::{
     BrowserSettings, BrowserView, CefString, ImplBrowser, ImplBrowserHost, ImplBrowserView,
-    ImplPanel, ImplView, Panel, RequestContext, RequestContextSettings, View, Window,
-    browser_view_create, request_context_create_context,
+    ImplPanel, ImplView, OverlayController, Panel, RequestContext, RequestContextSettings, View,
+    Window, browser_view_create, request_context_create_context,
 };
 
 use super::handlers::VesperClient;
@@ -35,6 +35,15 @@ pub(crate) struct Shell {
     pub content_panel: Panel,
     pub topbar_view: BrowserView,
     pub chrome_view: BrowserView,
+    /// Floating settings drawer (?role=drawer), shown as a window
+    /// overlay overlapping content — never part of the layout, so
+    /// opening it cannot expand the collapsed rail or top bar.
+    pub drawer_view: BrowserView,
+    pub drawer_overlay: Option<OverlayController>,
+    /// Invisible 5px edge overlays that catch hover when auto-hide has
+    /// hidden the sidebar/topbar completely (0px — no squished strip).
+    pub hover_sidebar_overlay: Option<OverlayController>,
+    pub hover_topbar_overlay: Option<OverlayController>,
     /// Live tab views by tab_id. Inactive views stay attached to the
     /// content panel but invisible, so per-tab history/scroll/form/
     /// media state survives switching and background tabs keep running

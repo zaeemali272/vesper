@@ -6,13 +6,13 @@ use std::sync::{Arc, mpsc};
 
 use cef::rc::Rc as _;
 use cef::{
-    App, BrowserProcessHandler, BrowserSettings, BrowserView, CefString, CommandLine, ImplApp,
-    ImplBrowserProcessHandler, ImplCommandLine, ImplPanel, ImplPanelDelegate, ImplViewDelegate,
-    ImplWindow, ImplWindowDelegate, Rect, Settings, ThreadId, View, Window, WindowDelegate,
-    WrapApp, WrapBrowserProcessHandler, WrapWindowDelegate, args::Args, browser_view_create,
-    execute_process, initialize, panel_create, post_task, quit_message_loop, run_message_loop,
-    shutdown, window_create_top_level, wrap_app, wrap_browser_process_handler,
-    wrap_window_delegate,
+    App, BrowserProcessHandler, BrowserSettings, BrowserView, CefString, CommandLine, DockingMode,
+    ImplApp, ImplBrowserProcessHandler, ImplCommandLine, ImplOverlayController, ImplPanel,
+    ImplPanelDelegate, ImplViewDelegate, ImplWindow, ImplWindowDelegate, Rect, Settings, ThreadId,
+    View, Window, WindowDelegate, WrapApp, WrapBrowserProcessHandler, WrapWindowDelegate,
+    args::Args, browser_view_create, execute_process, initialize, panel_create, post_task,
+    quit_message_loop, run_message_loop, shutdown, window_create_top_level, wrap_app,
+    wrap_browser_process_handler, wrap_window_delegate,
 };
 use directories::ProjectDirs;
 
@@ -23,7 +23,9 @@ use crate::workspace::BrowserState;
 
 use super::commands::{self, CommandTask};
 use super::handlers::VesperClient;
-use super::layout::{ContentDelegate, SidebarDelegate, TopbarDelegate, apply_layout};
+use super::layout::{
+    ContentDelegate, DrawerDelegate, HoverDelegate, SidebarDelegate, TopbarDelegate, apply_layout,
+};
 use super::shell::{self, Shell, TabView};
 use super::{CHROME_PORT, parse_hex_argb};
 
@@ -57,6 +59,8 @@ wrap_window_delegate! {
     struct VesperWindowDelegate {
         topbar_view: BrowserView,
         chrome_view: BrowserView,
+        drawer_view: BrowserView,
+        hover_views: (BrowserView, BrowserView), // (sidebar edge, topbar edge)
         initial_view: Option<BrowserView>,
         initial_context: Option<cef::RequestContext>,
         initial: InitialState,
@@ -85,12 +89,33 @@ wrap_window_delegate! {
             window.add_child_view(Some(&mut top_v));
             window.add_child_view(Some(&mut body_v));
 
+            // Floating drawer overlay: overlaps page content, docked
+            // CUSTOM so we position it ourselves (layout::position_drawer).
+            // Starts hidden; DrawerExpand toggles visibility only.
+            let mut drawer_v: View = (&self.drawer_view).into();
+            let drawer_overlay =
+                window.add_overlay_view(Some(&mut drawer_v), DockingMode::CUSTOM, 1);
+            if let Some(overlay) = &drawer_overlay {
+                overlay.set_visible(0);
+            }
+            // Invisible edge hover targets for auto-hide (see layout.rs).
+            let mut hover_side_v: View = (&self.hover_views.0).into();
+            let hover_sidebar_overlay =
+                window.add_overlay_view(Some(&mut hover_side_v), DockingMode::CUSTOM, 1);
+            let mut hover_top_v: View = (&self.hover_views.1).into();
+            let hover_topbar_overlay =
+                window.add_overlay_view(Some(&mut hover_top_v), DockingMode::CUSTOM, 1);
+
             let mut shell = Shell {
                 window: window.clone(),
                 body_panel,
                 content_panel,
                 topbar_view: self.topbar_view.clone(),
                 chrome_view: self.chrome_view.clone(),
+                drawer_view: self.drawer_view.clone(),
+                drawer_overlay,
+                hover_sidebar_overlay,
+                hover_topbar_overlay,
                 tabs: Default::default(),
                 shown: Vec::new(),
                 active_tab: None,
@@ -183,12 +208,16 @@ wrap_browser_process_handler! {
             // Chrome views use the global context (empty tab/workspace ids).
             let mut topbar_client = VesperClient::new(String::new(), String::new());
             let mut chrome_client = VesperClient::new(String::new(), String::new());
+            let mut drawer_client = VesperClient::new(String::new(), String::new());
             let topbar_url =
                 CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=topbar").as_str());
             let chrome_url =
                 CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=sidebar").as_str());
+            let drawer_url =
+                CefString::from(format!("http://127.0.0.1:{CHROME_PORT}/?role=drawer").as_str());
             let mut topbar_delegate = TopbarDelegate::new();
             let mut sidebar_delegate = SidebarDelegate::new();
+            let mut drawer_delegate = DrawerDelegate::new();
 
             let topbar_view = browser_view_create(
                 Some(&mut topbar_client),
@@ -205,6 +234,44 @@ wrap_browser_process_handler! {
                 None,
                 None,
                 Some(&mut sidebar_delegate),
+            );
+            let drawer_view = browser_view_create(
+                Some(&mut drawer_client),
+                Some(&drawer_url),
+                Some(&settings),
+                None,
+                None,
+                Some(&mut drawer_delegate),
+            );
+
+            // Transparent edge hover strips for auto-hide reveal.
+            let hover_settings = BrowserSettings {
+                background_color: 0,
+                ..Default::default()
+            };
+            let mut hover_side_client = VesperClient::new(String::new(), String::new());
+            let mut hover_top_client = VesperClient::new(String::new(), String::new());
+            let mut hover_side_delegate = HoverDelegate::new();
+            let mut hover_top_delegate = HoverDelegate::new();
+            let hover_sidebar_view = browser_view_create(
+                Some(&mut hover_side_client),
+                Some(&CefString::from(
+                    format!("http://127.0.0.1:{CHROME_PORT}/?role=hover&panel=sidebar").as_str(),
+                )),
+                Some(&hover_settings),
+                None,
+                None,
+                Some(&mut hover_side_delegate),
+            );
+            let hover_topbar_view = browser_view_create(
+                Some(&mut hover_top_client),
+                Some(&CefString::from(
+                    format!("http://127.0.0.1:{CHROME_PORT}/?role=hover&panel=topbar").as_str(),
+                )),
+                Some(&hover_settings),
+                None,
+                None,
+                Some(&mut hover_top_delegate),
             );
 
             // Only the active tab gets a view at startup; other tabs are
@@ -233,10 +300,24 @@ wrap_browser_process_handler! {
                 },
             );
 
-            if let (Some(topbar_view), Some(chrome_view)) = (topbar_view, chrome_view) {
+            if let (
+                Some(topbar_view),
+                Some(chrome_view),
+                Some(drawer_view),
+                Some(hover_sidebar_view),
+                Some(hover_topbar_view),
+            ) = (
+                topbar_view,
+                chrome_view,
+                drawer_view,
+                hover_sidebar_view,
+                hover_topbar_view,
+            ) {
                 let mut delegate = VesperWindowDelegate::new(
                     topbar_view,
                     chrome_view,
+                    drawer_view,
+                    (hover_sidebar_view, hover_topbar_view),
                     initial_view,
                     initial_context,
                     self.initial.clone(),

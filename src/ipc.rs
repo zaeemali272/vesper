@@ -95,6 +95,8 @@ pub enum UiCommand {
     /// without changing the persisted layout. Restored on close.
     DrawerExpand {
         open: bool,
+        /// Which drawer panel to show: settings|bookmarks|history|downloads.
+        panel: String,
     },
     NavAction(String),
     Zoom(f64),
@@ -106,6 +108,8 @@ pub enum UiCommand {
     FocusSearchBar,
     TogglePip,
     ToggleFullscreen,
+    /// New frame background (ARGB) after a theme change.
+    SetFrameBg(u32),
     ClearData {
         cache: bool,
         cookies: bool,
@@ -256,6 +260,14 @@ struct LayoutRequest {
 }
 
 #[derive(Deserialize)]
+struct ThemeRequest {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    accent: String,
+}
+
+#[derive(Deserialize)]
 struct HoverRevealRequest {
     panel: String,
     open: bool,
@@ -349,6 +361,8 @@ struct SplitRequest {
 #[derive(Deserialize)]
 struct DrawerRequest {
     open: bool,
+    #[serde(default)]
+    panel: String,
 }
 
 fn split_command(state: &BrowserState) -> UiCommand {
@@ -608,6 +622,28 @@ pub fn dispatch_request(
             send_cmd(ctx, UiCommand::SetLayout(req.mode.clone()));
             json_ok(format!(r#"{{"mode":"{}"}}"#, req.mode))
         }
+        ("POST", "/api/theme") => {
+            let Ok(req) = serde_json::from_str::<ThemeRequest>(body) else {
+                return bad_request();
+            };
+            let (mode, accent) = {
+                let mut state = ctx.state.lock().expect("state lock poisoned");
+                if crate::theme::THEME_MODES.contains(&req.mode.as_str()) {
+                    state.theme_mode = req.mode.clone();
+                }
+                if req.accent.starts_with('#') && req.accent.len() == 7 {
+                    state.accent = req.accent.clone();
+                }
+                persist_session(ctx, &state);
+                (state.theme_mode.clone(), state.accent.clone())
+            };
+            ctx.bump();
+            let palette = crate::theme::Theme::palette(&mode, &accent);
+            send_cmd(ctx, UiCommand::SetFrameBg(palette.surface_argb()));
+            json_ok(
+                serde_json::json!({ "mode": mode, "accent": accent, "theme": palette }).to_string(),
+            )
+        }
         ("POST", "/api/autohide") => {
             let Ok(req) = serde_json::from_str::<LayoutRequest>(body) else {
                 return bad_request();
@@ -641,7 +677,13 @@ pub fn dispatch_request(
             let Ok(req) = serde_json::from_str::<DrawerRequest>(body) else {
                 return bad_request();
             };
-            send_cmd(ctx, UiCommand::DrawerExpand { open: req.open });
+            send_cmd(
+                ctx,
+                UiCommand::DrawerExpand {
+                    open: req.open,
+                    panel: req.panel.clone(),
+                },
+            );
             json_ok(r#"{"ok":true}"#.into())
         }
         ("POST", "/api/tabs") => {
@@ -1091,6 +1133,12 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                             url: tab.url,
                         });
                         focus = true;
+                    }
+                    "open-settings" => {
+                        commands.push(UiCommand::DrawerExpand {
+                            open: true,
+                            panel: "settings".into(),
+                        });
                     }
                     "toggle-split" => {
                         state.toggle_split_view("");

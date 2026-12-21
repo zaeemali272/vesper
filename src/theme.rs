@@ -60,3 +60,52 @@ fn is_hex_color(v: &str) -> bool {
     let hex = v.trim().strip_prefix('#').unwrap_or("");
     matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
+
+pub const THEME_MODES: &[&str] = &["auto", "dark", "amoled", "light"];
+#[allow(dead_code)] // mirrored by the chrome UI swatch row
+pub const ACCENT_COLORS: &[&str] = &[
+    "#8fd0a8", "#8fc3e8", "#b4a7e8", "#e29bb0", "#e0b184", "#e8e3a1", "#7fd4c1", "#f0f0f0",
+];
+
+impl Theme {
+    /// Palette for a theme mode + accent. `auto` resolves to dark here;
+    /// the chrome UI resolves auto against the OS colour scheme live and
+    /// reports the effective surface back through /api/theme.
+    pub fn palette(mode: &str, accent: &str) -> Self {
+        let accent = if is_hex_color(accent) {
+            accent.to_string()
+        } else {
+            "#8fd0a8".into()
+        };
+        match mode {
+            "amoled" => Self {
+                background: "#000000".into(),
+                surface: "#050607".into(),
+                surface_hover: "#12161a".into(),
+                accent,
+                text: "#f2f5f3".into(),
+                muted: "#8b968f".into(),
+            },
+            "light" => Self {
+                background: "#eef1ef".into(),
+                surface: "#f7f9f7".into(),
+                surface_hover: "#e3e9e4".into(),
+                accent,
+                text: "#18201b".into(),
+                muted: "#5d6a61".into(),
+            },
+            _ => Self {
+                accent,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Surface colour as ARGB for CEF frame backgrounds.
+    pub fn surface_argb(&self) -> u32 {
+        let hex = self.surface.trim().trim_start_matches('#');
+        u32::from_str_radix(hex, 16)
+            .map(|v| 0xff00_0000 | v)
+            .unwrap_or(0xff14_181a)
+    }
+}

@@ -1,13 +1,25 @@
 "use strict";
 
-/* Vesper chrome UI. Two CEF views load this page: ?role=sidebar and
-   ?role=topbar. All user/page-derived strings are inserted with
+/* Vesper chrome UI. Three CEF views load this page: ?role=sidebar,
+   ?role=topbar, and ?role=drawer (floating overlay panel for
+   settings/saved/history/files). All user/page-derived strings are inserted with
    textContent — never innerHTML — so a crafted page title cannot
    execute script in the privileged chrome. */
 
 const LAYOUT_MODES = ["vertical", "horizontal", "hybrid", "collapsed"];
-const roleParam = new URLSearchParams(window.location.search).get("role");
-const role = roleParam === "topbar" ? "topbar" : "sidebar";
+const queryParams = new URLSearchParams(window.location.search);
+const roleParam = queryParams.get("role");
+const role = ["topbar", "drawer", "hover"].includes(roleParam) ? roleParam : "sidebar";
+if (role === "hover") {
+  // Invisible edge strip: touching it reveals the auto-hidden bar.
+  document.documentElement.style.background = "transparent";
+  document.body.style.background = "transparent";
+  document.body.innerHTML = "";
+  const panel = queryParams.get("panel") === "topbar" ? "topbar" : "sidebar";
+  document.addEventListener("mouseenter", () => {
+    post("/api/hover-reveal", { panel, open: true });
+  });
+}
 document.body.dataset.role = role;
 
 /* Session token injected by the core into index.html. The core replaces
@@ -59,7 +71,8 @@ const state = {
   downloads: [],
   drawerOpen: false,
   drawerPanel: "settings",
-  drawerExpandPosted: false,
+  themeMode: "dark",
+  accent: "#8fd0a8",
   findOpen: false,
   editingSpaceId: null,
   hovering: false,
@@ -232,8 +245,14 @@ async function syncState() {
     if (res.status === 204) return;
     const data = await res.json();
     state.version = data.version;
-    applyTheme(data.theme);
     const s = data.state || {};
+    const nextMode = THEME_MODES.includes(s.theme_mode) ? s.theme_mode : "dark";
+    const nextAccent = safeAccent(s.accent);
+    if (nextMode !== state.themeMode || nextAccent !== state.accent) {
+      state.themeMode = nextMode;
+      state.accent = nextAccent;
+      applyTheme();
+    }
     state.workspaces = s.workspaces || [];
     state.activeWorkspaceId = s.active_workspace_id || "";
     state.splitTabIds = s.split_tab_ids || null;
@@ -289,22 +308,92 @@ function syncToggle(id, value) {
   if (input.checked !== !!value) input.checked = !!value;
 }
 
-function applyTheme(theme) {
-  if (!theme) return;
+/* Theme palettes — must match src/theme.rs exactly. Auto resolves
+   against the OS colour scheme here in the chrome (core stores "auto"
+   and uses dark for the window frame; the chrome itself follows the OS). */
+const THEME_MODES = ["auto", "dark", "amoled", "light"];
+const ACCENT_SWATCHES = [
+  "#8fd0a8", "#8fc3e8", "#b4a7e8", "#e29bb0",
+  "#e0b184", "#e8e3a1", "#7fd4c1", "#f0f0f0",
+];
+const PALETTES = {
+  dark: {
+    "--bg": "#0c0f10", "--surface": "#14181a", "--surface-hover": "#1f2629",
+    "--text": "#e7ebe9", "--muted": "#9aa5a0",
+    "--border": "rgba(255, 255, 255, 0.07)",
+    "--border-strong": "rgba(255, 255, 255, 0.14)",
+    "--danger": "#e08a8a", scheme: "dark",
+  },
+  amoled: {
+    "--bg": "#000000", "--surface": "#050607", "--surface-hover": "#12161a",
+    "--text": "#f2f5f3", "--muted": "#8b968f",
+    "--border": "rgba(255, 255, 255, 0.09)",
+    "--border-strong": "rgba(255, 255, 255, 0.18)",
+    "--danger": "#e08a8a", scheme: "dark",
+  },
+  light: {
+    "--bg": "#eef1ef", "--surface": "#f7f9f7", "--surface-hover": "#e3e9e4",
+    "--text": "#18201b", "--muted": "#5d6a61",
+    "--border": "rgba(24, 32, 27, 0.12)",
+    "--border-strong": "rgba(24, 32, 27, 0.22)",
+    "--danger": "#b23a3a", scheme: "light",
+  },
+};
+const darkSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+function resolvedThemeMode() {
+  if (state.themeMode !== "auto") return state.themeMode;
+  return darkSchemeQuery.matches ? "dark" : "light";
+}
+
+function onAccentColor(accent) {
+  // Readable text on a filled accent surface (badges).
+  const hex = accent.replace("#", "");
+  if (hex.length !== 6) return "#0c0f10";
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance > 0.55 ? "#10151a" : "#f7f9f7";
+}
+
+function applyTheme() {
+  const palette = PALETTES[resolvedThemeMode()] || PALETTES.dark;
   const root = document.documentElement.style;
-  const map = {
-    background: "--bg",
-    surface: "--surface",
-    surface_hover: "--surface-hover",
-    text: "--text",
-    muted: "--muted",
-  };
-  for (const [key, cssVar] of Object.entries(map)) {
-    if (typeof theme[key] === "string" && HEX_COLOR.test(theme[key].trim())) {
-      root.setProperty(cssVar, theme[key].trim());
-    }
+  for (const [cssVar, value] of Object.entries(palette)) {
+    if (cssVar.startsWith("--")) root.setProperty(cssVar, value);
+  }
+  const accent = safeAccent(state.accent);
+  root.setProperty("--accent", accent);
+  root.setProperty("--on-accent", onAccentColor(accent));
+  root.setProperty("color-scheme", palette.scheme);
+  document.body.dataset.theme = resolvedThemeMode();
+  renderThemeControls();
+}
+
+function renderThemeControls() {
+  document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.themeMode === state.themeMode);
+  });
+  const accent = safeAccent(state.accent).toLowerCase();
+  document.querySelectorAll(".swatch").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.accent === accent);
+  });
+  const custom = el("accent-custom");
+  if (custom && document.activeElement !== custom && /^#[0-9a-f]{6}$/i.test(accent)) {
+    custom.value = accent;
   }
 }
+
+async function setTheme(mode, accent) {
+  if (THEME_MODES.includes(mode)) state.themeMode = mode;
+  if (accent) state.accent = safeAccent(accent);
+  applyTheme(); // instant, before the round-trip
+  await post("/api/theme", { mode: state.themeMode, accent: state.accent });
+  syncState();
+}
+
+darkSchemeQuery.addEventListener?.("change", () => {
+  if (state.themeMode === "auto") applyTheme();
+});
 
 async function navigate(rawUrl) {
   await post("/api/navigate", { url: normalizeUrl(rawUrl) });
@@ -344,10 +433,6 @@ function focusUrlInput() {
 function renderChrome() {
   document.body.dataset.layout = state.layout;
   document.body.dataset.autohide = state.autoHide;
-  const ws = activeWorkspace();
-  if (ws) {
-    document.documentElement.style.setProperty("--accent", safeAccent(ws.accent));
-  }
   renderLayoutChips();
   const autohideSelect = el("opt-autohide");
   if (document.activeElement !== autohideSelect && autohideSelect.value !== state.autoHide) {
@@ -681,43 +766,44 @@ function renderDownloads() {
         })));
 }
 
-/* ---------------- drawer ---------------- */
-function drawerNeedsExpand() {
-  return state.layout === "collapsed" || state.layout === "horizontal";
-}
-
-function openDrawer(panel) {
+/* ---------------- drawer (floating overlay) ----------------
+   The drawer lives in its own CEF overlay view (?role=drawer) that
+   floats above the page. Sidebar/topbar views never render it and
+   never expand — their menu buttons only ask the core to show the
+   overlay. Inside the drawer view, tabs switch locally; close/Esc and
+   navigating from an entry ask the core to hide the overlay. */
+window.setDrawerPanel = (panel) => showDrawerPanel(panel);
+function showDrawerPanel(panel) {
   state.drawerPanel = panel;
-  const wasOpen = state.drawerOpen;
   state.drawerOpen = true;
-  document.body.classList.add("drawer-open");
   drawerEl.classList.remove("hidden");
   for (const name of ["settings", "bookmarks", "history", "downloads"]) {
     el(`drawer-tab-${name}`).classList.toggle("active", name === panel);
     el(`panel-${name}`).classList.toggle("hidden", name !== panel);
   }
-  if (!wasOpen && drawerNeedsExpand()) {
-    state.drawerExpandPosted = true;
-    post("/api/drawer", { open: true });
-  }
   syncStats();
 }
 
+function openDrawer(panel) {
+  if (role === "drawer") {
+    showDrawerPanel(panel);
+  } else {
+    // Ask CEF to float the drawer overlay over the content. The panel
+    // name rides along so the overlay can open on the right tab.
+    post("/api/drawer", { open: true, panel });
+  }
+}
+
 function closeDrawer() {
-  if (!state.drawerOpen) return;
-  state.drawerOpen = false;
-  document.body.classList.remove("drawer-open");
-  drawerEl.classList.add("hidden");
-  if (state.drawerExpandPosted) {
-    state.drawerExpandPosted = false;
+  if (role === "drawer") {
+    state.drawerOpen = false;
     post("/api/drawer", { open: false });
   }
   maybePostHoverClose();
 }
 
 function toggleDrawer(panel) {
-  if (state.drawerOpen && state.drawerPanel === panel) closeDrawer();
-  else openDrawer(panel);
+  openDrawer(panel);
 }
 
 /* ---------------- find ---------------- */
@@ -815,7 +901,6 @@ async function pinCurrent() {
   syncState();
 }
 el("pin-current-btn").addEventListener("click", pinCurrent);
-el("pin-current-collapsed-btn").addEventListener("click", pinCurrent);
 
 el("new-space-btn").addEventListener("click", async () => {
   await post("/api/spaces", { action: "create", name: "" });
@@ -839,7 +924,7 @@ el("open-bookmarks-btn").addEventListener("click", () => toggleDrawer("bookmarks
 el("open-downloads-btn").addEventListener("click", () => toggleDrawer("downloads"));
 el("open-history-btn").addEventListener("click", () => toggleDrawer("history"));
 for (const name of ["settings", "bookmarks", "history", "downloads"]) {
-  el(`drawer-tab-${name}`).addEventListener("click", () => openDrawer(name));
+  el(`drawer-tab-${name}`).addEventListener("click", () => showDrawerPanel(name));
 }
 el("drawer-close").addEventListener("click", closeDrawer);
 
@@ -883,12 +968,38 @@ el("btn-update-filters").addEventListener("click", async () => {
   setTimeout(syncStats, 1500);
 });
 
+/* ---------------- theme controls ---------------- */
+document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+  btn.addEventListener("click", () => setTheme(btn.dataset.themeMode, state.accent));
+});
+{
+  const swatchesEl = el("accent-swatches");
+  for (const accent of ACCENT_SWATCHES) {
+    const btn = document.createElement("button");
+    btn.className = "swatch";
+    btn.dataset.accent = accent;
+    btn.style.background = accent;
+    btn.title = `Accent ${accent}`;
+    btn.setAttribute("aria-label", `Accent colour ${accent}`);
+    btn.addEventListener("click", () => setTheme(state.themeMode, accent));
+    swatchesEl.appendChild(btn);
+  }
+}
+el("accent-custom").addEventListener("input", (e) => {
+  state.accent = safeAccent(e.target.value);
+  applyTheme();
+});
+el("accent-custom").addEventListener("change", (e) => {
+  setTheme(state.themeMode, e.target.value);
+});
+
 /* ---------------- auto-hide hover ---------------- */
 let hoverCloseTimer = null;
 function hoverPanel() {
   return role === "topbar" ? "topbar" : "sidebar";
 }
 function hoverRelevant() {
+  if (role === "drawer") return false;
   const mode = state.autoHide;
   return mode === "all" || mode === "zen" || mode === hoverPanel();
 }
@@ -900,7 +1011,7 @@ function maybePostHoverClose() {
   if (!hoverRelevant() || state.hovering || state.drawerOpen || urlInputFocused()) return;
   post("/api/hover-reveal", { panel: hoverPanel(), open: false });
 }
-const hoverTarget = role === "topbar" ? topbarEl : sidebarEl;
+const hoverTarget = role === "topbar" ? topbarEl : role === "drawer" ? drawerEl : sidebarEl;
 hoverTarget.addEventListener("mouseenter", () => {
   state.hovering = true;
   clearTimeout(hoverCloseTimer);
@@ -964,6 +1075,15 @@ window.addEventListener("keydown", (e) => {
     tabAction("activate", { tab_id: ws.tabs[index].id });
   }
 });
+
+/* ---------------- startup ---------------- */
+applyTheme();
+if (role === "drawer") {
+  const panel = queryParams.get("panel");
+  showDrawerPanel(
+    ["settings", "bookmarks", "history", "downloads"].includes(panel) ? panel : "settings",
+  );
+}
 
 /* ---------------- polling ---------------- */
 async function pollState() {

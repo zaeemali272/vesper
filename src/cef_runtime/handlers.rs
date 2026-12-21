@@ -7,18 +7,20 @@ use std::sync::atomic::Ordering;
 
 use cef::rc::Rc as _;
 use cef::{
-    BeforeDownloadCallback, Browser, BrowserSettings, Callback, CefString, Client, DictionaryValue,
-    DisplayHandler, DownloadHandler, DownloadItem, DownloadItemCallback, Frame,
-    ImplBeforeDownloadCallback, ImplBrowser, ImplClient, ImplDisplayHandler, ImplDownloadHandler,
-    ImplDownloadItem, ImplFrame, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler,
-    ImplRequest, ImplRequestHandler, ImplResourceRequestHandler, KeyEvent, KeyEventType,
-    KeyboardHandler, LifeSpanHandler, LoadHandler, PopupFeatures, Request, RequestHandler,
+    BeforeDownloadCallback, Browser, BrowserSettings, Callback, CefString, Client,
+    ContextMenuHandler, ContextMenuMediaType, ContextMenuParams, DictionaryValue, DisplayHandler,
+    DownloadHandler, DownloadItem, DownloadItemCallback, EventFlags, Frame,
+    ImplBeforeDownloadCallback, ImplBrowser, ImplBrowserHost, ImplClient, ImplContextMenuHandler,
+    ImplContextMenuParams, ImplDisplayHandler, ImplDownloadHandler, ImplDownloadItem, ImplFrame,
+    ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, ImplMenuModel, ImplRequest,
+    ImplRequestHandler, ImplResourceRequestHandler, KeyEvent, KeyEventType, KeyboardHandler,
+    LifeSpanHandler, LoadHandler, MenuId, MenuModel, Point, PopupFeatures, Request, RequestHandler,
     ResourceRequestHandler, ResourceType, ReturnValue, TransitionType, WindowInfo,
-    WindowOpenDisposition, WrapClient, WrapDisplayHandler, WrapDownloadHandler,
-    WrapKeyboardHandler, WrapLifeSpanHandler, WrapLoadHandler, WrapRequestHandler,
-    WrapResourceRequestHandler, wrap_client, wrap_display_handler, wrap_download_handler,
-    wrap_keyboard_handler, wrap_life_span_handler, wrap_load_handler, wrap_request_handler,
-    wrap_resource_request_handler,
+    WindowOpenDisposition, WrapClient, WrapContextMenuHandler, WrapDisplayHandler,
+    WrapDownloadHandler, WrapKeyboardHandler, WrapLifeSpanHandler, WrapLoadHandler,
+    WrapRequestHandler, WrapResourceRequestHandler, wrap_client, wrap_context_menu_handler,
+    wrap_display_handler, wrap_download_handler, wrap_keyboard_handler, wrap_life_span_handler,
+    wrap_load_handler, wrap_request_handler, wrap_resource_request_handler,
 };
 use directories::UserDirs;
 
@@ -58,6 +60,12 @@ wrap_client! {
         }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(VesperRequestHandler::new())
+        }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(VesperContextMenuHandler::new(
+                self.tab_id.clone(),
+                self.workspace_id.clone(),
+            ))
         }
     }
 }
@@ -656,6 +664,270 @@ wrap_keyboard_handler! {
                 return 1;
             }
             0
+        }
+    }
+}
+
+// ---------------------------------------------------------------- context menu
+
+// Custom command ids offset from MENU_ID_USER_FIRST (26500). We implement
+// every item ourselves instead of relying on CEF's default handling of
+// the standard ids, so behaviour is identical in alloy chrome/content.
+const MENU_BACK: i32 = 0;
+const MENU_FORWARD: i32 = 1;
+const MENU_RELOAD: i32 = 2;
+const MENU_OPEN_LINK: i32 = 3;
+const MENU_COPY_LINK: i32 = 4;
+const MENU_OPEN_IMAGE: i32 = 5;
+const MENU_COPY_IMAGE: i32 = 6;
+const MENU_CUT: i32 = 7;
+const MENU_COPY: i32 = 8;
+const MENU_PASTE: i32 = 9;
+const MENU_SELECT_ALL: i32 = 10;
+const MENU_NEW_TAB: i32 = 11;
+const MENU_TOGGLE_SPLIT: i32 = 12;
+const MENU_TOGGLE_COLLAPSED: i32 = 13;
+const MENU_SETTINGS: i32 = 14;
+const MENU_VIEW_SOURCE: i32 = 15;
+const MENU_INSPECT: i32 = 16;
+
+fn menu_id(offset: i32) -> i32 {
+    MenuId::USER_FIRST.get_raw() as i32 + offset
+}
+
+fn add_item(model: &MenuModel, offset: i32, label: &str, enabled: bool) {
+    model.add_item(menu_id(offset), Some(&CefString::from(label)));
+    if !enabled {
+        model.set_enabled(menu_id(offset), 0);
+    }
+}
+
+/// No clipboard API in cef-rs bindings: copy via a temporary textarea +
+/// execCommand, which works on http pages too (navigator.clipboard
+/// needs a secure context). JSON-escaped so URLs can't break out.
+fn copy_text(frame: &Frame, text: &str) {
+    let Ok(json) = serde_json::to_string(text) else {
+        return;
+    };
+    let js = format!(
+        "(() => {{ const ta = document.createElement('textarea'); \
+         ta.value = {json}; ta.style.position = 'fixed'; ta.style.opacity = '0'; \
+         document.body.appendChild(ta); ta.select(); \
+         try {{ document.execCommand('copy'); }} catch (e) {{}} \
+         ta.remove(); }})();"
+    );
+    frame.execute_java_script(Some(&CefString::from(js.as_str())), None, 0);
+}
+
+wrap_context_menu_handler! {
+    struct VesperContextMenuHandler {
+        tab_id: String,
+        workspace_id: String,
+    }
+
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            let (Some(params), Some(model)) = (params, model) else {
+                return;
+            };
+            model.clear();
+            let is_chrome = self.tab_id.is_empty();
+            let link_url = CefString::from(&params.link_url()).to_string();
+            let source_url = CefString::from(&params.source_url()).to_string();
+            let selection = CefString::from(&params.selection_text()).to_string();
+            let editable = params.is_editable() != 0;
+            let is_image = params.media_type() == ContextMenuMediaType::IMAGE
+                && !source_url.is_empty();
+
+            if is_chrome {
+                // Sidebar/topbar/drawer menu. Edit items first when the
+                // click was in a text field (e.g. the URL input).
+                if editable {
+                    add_item(model, MENU_CUT, "Cut", !selection.is_empty());
+                    add_item(model, MENU_COPY, "Copy", !selection.is_empty());
+                    add_item(model, MENU_PASTE, "Paste", true);
+                    add_item(model, MENU_SELECT_ALL, "Select all", true);
+                    model.add_separator();
+                } else if !selection.is_empty() {
+                    add_item(model, MENU_COPY, "Copy", true);
+                    model.add_separator();
+                }
+                add_item(model, MENU_NEW_TAB, "New tab", true);
+                add_item(model, MENU_TOGGLE_COLLAPSED, "Toggle collapsed sidebar", true);
+                add_item(model, MENU_TOGGLE_SPLIT, "Toggle split view", true);
+                model.add_separator();
+                add_item(model, MENU_SETTINGS, "Settings", true);
+                return;
+            }
+
+            let can_back = browser.as_ref().map(|b| b.can_go_back() != 0).unwrap_or(false);
+            let can_forward = browser
+                .as_ref()
+                .map(|b| b.can_go_forward() != 0)
+                .unwrap_or(false);
+            add_item(model, MENU_BACK, "Back", can_back);
+            add_item(model, MENU_FORWARD, "Forward", can_forward);
+            add_item(model, MENU_RELOAD, "Reload", true);
+
+            let mut needs_separator = true;
+            if !link_url.is_empty() {
+                if needs_separator {
+                    model.add_separator();
+                    needs_separator = false;
+                }
+                add_item(model, MENU_OPEN_LINK, "Open link in new tab", true);
+                add_item(model, MENU_COPY_LINK, "Copy link address", true);
+            }
+            if is_image {
+                if needs_separator {
+                    model.add_separator();
+                    needs_separator = false;
+                }
+                add_item(model, MENU_OPEN_IMAGE, "Open image in new tab", true);
+                add_item(model, MENU_COPY_IMAGE, "Copy image address", true);
+            }
+            if editable {
+                if needs_separator {
+                    model.add_separator();
+                }
+                add_item(model, MENU_CUT, "Cut", !selection.is_empty());
+                add_item(model, MENU_COPY, "Copy", !selection.is_empty());
+                add_item(model, MENU_PASTE, "Paste", true);
+                add_item(model, MENU_SELECT_ALL, "Select all", true);
+            } else if !selection.is_empty() {
+                if needs_separator {
+                    model.add_separator();
+                }
+                add_item(model, MENU_COPY, "Copy", true);
+            }
+
+            model.add_separator();
+            add_item(model, MENU_NEW_TAB, "New tab", true);
+            add_item(model, MENU_TOGGLE_SPLIT, "Toggle split view", true);
+            model.add_separator();
+            add_item(model, MENU_SETTINGS, "Settings", true);
+            add_item(model, MENU_VIEW_SOURCE, "View page source", true);
+            add_item(model, MENU_INSPECT, "Inspect", true);
+        }
+
+        fn on_context_menu_command(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            command_id: ::std::os::raw::c_int,
+            _event_flags: EventFlags,
+        ) -> ::std::os::raw::c_int {
+            let offset = command_id - MenuId::USER_FIRST.get_raw() as i32;
+            let link_url = params
+                .as_ref()
+                .map(|p| CefString::from(&p.link_url()).to_string())
+                .unwrap_or_default();
+            let source_url = params
+                .as_ref()
+                .map(|p| CefString::from(&p.source_url()).to_string())
+                .unwrap_or_default();
+            let page_url = params
+                .as_ref()
+                .map(|p| CefString::from(&p.page_url()).to_string())
+                .unwrap_or_default();
+
+            // Open in a new tab in this tab's space; chrome views have no
+            // workspace, so fall back to a plain new tab there.
+            let open_tab = |url: String| {
+                if self.workspace_id.is_empty() {
+                    send_live_event(LiveEvent::Shortcut("new-tab".to_string()));
+                } else {
+                    send_live_event(LiveEvent::OpenTab {
+                        workspace_id: self.workspace_id.clone(),
+                        url,
+                    });
+                }
+            };
+
+            match offset {
+                MENU_BACK => {
+                    if let Some(b) = browser {
+                        b.go_back();
+                    }
+                }
+                MENU_FORWARD => {
+                    if let Some(b) = browser {
+                        b.go_forward();
+                    }
+                }
+                MENU_RELOAD => {
+                    if let Some(b) = browser {
+                        b.reload();
+                    }
+                }
+                MENU_OPEN_LINK => open_tab(link_url),
+                MENU_OPEN_IMAGE => open_tab(source_url),
+                MENU_COPY_LINK => {
+                    if let Some(f) = frame {
+                        copy_text(f, &link_url);
+                    }
+                }
+                MENU_COPY_IMAGE => {
+                    if let Some(f) = frame {
+                        copy_text(f, &source_url);
+                    }
+                }
+                MENU_CUT => {
+                    if let Some(f) = frame {
+                        f.cut();
+                    }
+                }
+                MENU_COPY => {
+                    if let Some(f) = frame {
+                        f.copy();
+                    }
+                }
+                MENU_PASTE => {
+                    if let Some(f) = frame {
+                        f.paste();
+                    }
+                }
+                MENU_SELECT_ALL => {
+                    if let Some(f) = frame {
+                        f.select_all();
+                    }
+                }
+                MENU_NEW_TAB => {
+                    send_live_event(LiveEvent::Shortcut("new-tab".to_string()));
+                }
+                MENU_TOGGLE_SPLIT => {
+                    send_live_event(LiveEvent::Shortcut("toggle-split".to_string()));
+                }
+                MENU_TOGGLE_COLLAPSED => {
+                    send_live_event(LiveEvent::Shortcut("toggle-collapsed".to_string()));
+                }
+                MENU_SETTINGS => {
+                    send_live_event(LiveEvent::Shortcut("open-settings".to_string()));
+                }
+                MENU_VIEW_SOURCE => {
+                    if !page_url.is_empty() {
+                        open_tab(format!("view-source:{page_url}"));
+                    }
+                }
+                MENU_INSPECT => {
+                    let point = params.as_ref().map(|p| Point {
+                        x: p.xcoord(),
+                        y: p.ycoord(),
+                    });
+                    if let Some(host) = browser.and_then(|b| b.host()) {
+                        host.show_dev_tools(None, None, None, point.as_ref());
+                    }
+                }
+                _ => return 0,
+            }
+            1
         }
     }
 }

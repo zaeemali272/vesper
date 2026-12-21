@@ -10,7 +10,7 @@ use cef::{
 
 use crate::ipc::UiCommand;
 
-use super::layout::apply_layout;
+use super::layout::{apply_layout, set_drawer_visible};
 use super::shell::{Shell, with_shell};
 
 wrap_task! {
@@ -143,8 +143,26 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                 apply_layout(shell);
             }
         }
-        UiCommand::DrawerExpand { open } => {
+        UiCommand::DrawerExpand { open, panel } => {
             shell.drawer_open = *open;
+            apply_layout(shell);
+            set_drawer_visible(shell, *open);
+            if *open
+                && ["settings", "bookmarks", "history", "downloads"].contains(&panel.as_str())
+                && let Some(frame) = shell.drawer_view.browser().and_then(|b| b.main_frame())
+            {
+                frame.execute_java_script(
+                    Some(&CefString::from(
+                        format!("window.setDrawerPanel && window.setDrawerPanel('{panel}')")
+                            .as_str(),
+                    )),
+                    None,
+                    0,
+                );
+            }
+        }
+        UiCommand::SetFrameBg(argb) => {
+            shell.frame_bg = *argb;
             apply_layout(shell);
         }
         UiCommand::NavAction(action) => nav_action(shell, action),

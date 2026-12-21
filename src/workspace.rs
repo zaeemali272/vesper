@@ -73,11 +73,23 @@ pub struct BrowserState {
     pub history: Vec<HistoryEntry>,
     #[serde(default)]
     pub closed_tabs: Vec<ClosedTab>,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_accent")]
+    pub accent: String,
     pub next_tab_seq: usize,
 }
 
 fn default_auto_hide() -> String {
     "none".into()
+}
+
+fn default_theme_mode() -> String {
+    "dark".into()
+}
+
+fn default_accent() -> String {
+    "#8fd0a8".into()
 }
 
 pub fn now_secs() -> u64 {
@@ -129,6 +141,8 @@ impl Default for BrowserState {
             pinned: vec![],
             history: vec![],
             closed_tabs: vec![],
+            theme_mode: default_theme_mode(),
+            accent: default_accent(),
             next_tab_seq: 2,
         }
     }
@@ -161,6 +175,12 @@ impl BrowserState {
         }
         if !AUTO_HIDE_MODES.contains(&self.auto_hide.as_str()) {
             self.auto_hide = "none".into();
+        }
+        if !crate::theme::THEME_MODES.contains(&self.theme_mode.as_str()) {
+            self.theme_mode = default_theme_mode();
+        }
+        if !self.accent.starts_with('#') || self.accent.len() != 7 {
+            self.accent = default_accent();
         }
         if !self
             .workspaces
