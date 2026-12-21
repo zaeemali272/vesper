@@ -163,18 +163,27 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             shell.drawer_open = *open;
             apply_layout(shell);
             set_drawer_visible(shell, *open);
-            if *open
-                && ["settings", "bookmarks", "history", "downloads"].contains(&panel.as_str())
-                && let Some(frame) = shell.drawer_view.browser().and_then(|b| b.main_frame())
-            {
-                frame.execute_java_script(
-                    Some(&CefString::from(
-                        format!("window.setDrawerPanel && window.setDrawerPanel('{panel}')")
-                            .as_str(),
-                    )),
-                    None,
-                    0,
-                );
+            if *open {
+                // Load the drawer page with the requested panel in the
+                // URL. (Injecting JS was unreliable: the overlay
+                // browser may not exist until first shown, so every
+                // button opened Settings.)
+                let panel = if ["settings", "adblock", "bookmarks", "history", "downloads"]
+                    .contains(&panel.as_str())
+                {
+                    panel.as_str()
+                } else {
+                    "settings"
+                };
+                if let Some(frame) = shell.drawer_view.browser().and_then(|b| b.main_frame()) {
+                    frame.load_url(Some(&CefString::from(
+                        format!(
+                            "http://127.0.0.1:{}/?role=drawer&panel={panel}",
+                            super::CHROME_PORT
+                        )
+                        .as_str(),
+                    )));
+                }
             }
         }
         UiCommand::SetFrameBg(argb) => {

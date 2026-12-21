@@ -67,7 +67,7 @@ fn compute_sizes(shell: &Shell) -> (i32, i32, i32) {
         _ => {}
     }
 
-    (top_h, side_w, 4)
+    (top_h, side_w, 0)
 }
 
 /// Re-apply sizes/visibility/flex for the whole window.
@@ -85,7 +85,7 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
             bottom: pad,
             right: pad,
         },
-        between_child_spacing: if top_h > 0 && !borderless { 4 } else { 0 },
+        between_child_spacing: 0,
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..Default::default()
     };
@@ -93,16 +93,26 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
 
     let body_settings = BoxLayoutSettings {
         horizontal: 1,
-        between_child_spacing: if side_w > 0 && !borderless { 4 } else { 0 },
+        between_child_spacing: 0,
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..Default::default()
     };
     let body_layout = shell.body_panel.set_to_box_layout(Some(&body_settings));
 
     let split = shell.shown.len() > 1;
+    // Zen style: sidebar/topbar flush with the window edges (no outer
+    // margin/gaps); only the page content is inset, floating inside the
+    // frame. Fullscreen/PiP get no inset at all.
+    let content_inset = if borderless { 0 } else { 8 };
     let content_settings = BoxLayoutSettings {
         horizontal: 1,
-        between_child_spacing: if split { 4 } else { 0 },
+        inside_border_insets: Insets {
+            top: if top_h > 0 { 0 } else { content_inset },
+            left: content_inset,
+            bottom: content_inset,
+            right: content_inset,
+        },
+        between_child_spacing: if split { 8 } else { 0 },
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..Default::default()
     };
@@ -168,20 +178,21 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
     shell.window.layout();
 }
 
-/// Position the floating drawer overlay just inside the sidebar/topbar
-/// edge, overlapping page content, clamped to the window. Uses the
-/// *actual* current bar sizes (auto-hide aware): collapsed x=52,
-/// vertical/hybrid x=256, horizontal x=8; y=54 with a top bar, else 8.
+/// Position the floating drawer overlay bottom-anchored (popping up
+/// from the footer), clear of the sidebar/rail, overlapping page
+/// content, clamped to the window.
 pub(crate) fn position_drawer(shell: &Shell) {
     let Some(overlay) = &shell.drawer_overlay else {
         return;
     };
-    let (top_h, side_w, _pad) = compute_sizes(shell);
+    let (_top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
+    // Bottom-anchored, popping up from the footer buttons, and always
+    // clear of the sidebar/rail (never floating on top of it).
     let x = if side_w > 0 { side_w + 8 } else { 8 };
-    let y = if top_h > 0 { top_h + 8 } else { 8 };
     let width = DRAWER_OVERLAY_W.min((win.width - x - 8).max(200));
-    let height = DRAWER_OVERLAY_H.min((win.height - y - 8).max(200));
+    let height = DRAWER_OVERLAY_H.min((win.height - 16).max(200));
+    let y = (win.height - height - 8).max(8);
     overlay.set_bounds(Some(&Rect {
         x,
         y,
