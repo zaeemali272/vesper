@@ -41,10 +41,6 @@ const TOKEN = resolveToken();
 const ICONS = {
   close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
   split: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M12 5v14"/></svg>',
-  personal: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.6"/><path d="M5 20c.8-3.4 3.6-5 7-5s6.2 1.6 7 5"/></svg>',
-  work: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7.5" width="18" height="12" rx="2"/><path d="M8.5 7.5V6a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v1.5"/></svg>',
-  research: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m15.5 8.5-1.8 5.2-5.2 1.8 1.8-5.2z"/></svg>',
-  layers: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3.5 9 4.5-9 4.5-9-4.5z"/><path d="m3.5 12.5 8.5 4.2 8.5-4.2"/><path d="m3.5 16.5 8.5 4.2 8.5-4.2"/></svg>',
 };
 
 const el = (id) => document.getElementById(id);
@@ -82,7 +78,6 @@ const state = {
   optimisticTabs: [],
   statsLoaded: false,
   stateLoaded: false,
-  editingSpaceId: null,
   hovering: false,
   coreOnline: null,
 };
@@ -214,19 +209,6 @@ function faviconNode(url, title, isLoading = false) {
     wrap.appendChild(img);
   }
   return wrap;
-}
-
-function spaceIconNode(workspace) {
-  const span = document.createElement("span");
-  span.className = "ws-icon";
-  span.style.color = safeAccent(workspace.accent);
-  const key = `${workspace.id} ${workspace.name}`.toLowerCase();
-  const icon = key.includes("work") ? ICONS.work
-    : key.includes("research") ? ICONS.research
-    : key.includes("personal") ? ICONS.personal
-    : ICONS.layers;
-  span.innerHTML = icon; // static icon markup only, no user data
-  return span;
 }
 
 /* Rebuild a list only when its signature changed, preserving scroll
@@ -520,7 +502,17 @@ async function closeTab(tabId) {
   await syncState();
 }
 
+function currentActiveTabId() {
+  const ws = activeWorkspace();
+  return state.optimisticActiveId || (ws ? ws.active_tab_id : null);
+}
+
 async function activateTab(tabId) {
+  // Clicking (or double-clicking) the already-active tab must never
+  // re-activate/reload it. Check live state, not the render-time
+  // activeId closure, which is stale on the second click of a
+  // double-click after optimistic activation.
+  if (!tabId || tabId === currentActiveTabId()) return;
   optimisticActivate(tabId);
   await post("/api/tabs", { action: "activate", tab_id: tabId });
   await syncState();
@@ -584,7 +576,6 @@ function renderChrome() {
     }
   });
   renderPinned();
-  renderSpaces();
   renderTabs();
   renderBookmarks();
   renderHistory();
@@ -638,95 +629,6 @@ function renderPinned() {
       });
       return btn;
     }));
-}
-
-function renderSpaces() {
-  if (state.editingSpaceId) return; // don't clobber an inline rename
-  const data = {
-    spaces: state.workspaces.map((w) => ({ id: w.id, name: w.name, accent: w.accent })),
-    active: state.activeWorkspaceId,
-  };
-  renderList(el("workspace-list"), "spaces", data, () =>
-    state.workspaces.map((w) => {
-      const btn = document.createElement("button");
-      btn.className = `workspace-btn${w.id === state.activeWorkspaceId ? " active" : ""}`;
-      btn.dataset.focusKey = `space:${w.id}`;
-      btn.title = state.workspaces.length > 1
-        ? `${w.name}\nDouble-click to rename · Middle-click to delete`
-        : `${w.name}\nDouble-click to rename`;
-      btn.appendChild(spaceIconNode(w));
-      const name = document.createElement("span");
-      name.className = "ws-name";
-      name.textContent = w.name;
-      btn.appendChild(name);
-      btn.addEventListener("click", () => switchWorkspace(w.id));
-      btn.addEventListener("dblclick", (e) => {
-        e.preventDefault();
-        startRenameSpace(btn, w);
-      });
-      btn.addEventListener("auxclick", async (e) => {
-        if (e.button !== 1 || state.workspaces.length <= 1) return;
-        e.preventDefault();
-        await post("/api/spaces", { action: "delete", id: w.id });
-        syncState();
-      });
-      return btn;
-    }));
-
-  renderList(el("topbar-workspaces"), "spaces-top", data, () =>
-    state.workspaces.map((w) => {
-      const btn = document.createElement("button");
-      btn.className = `workspace-chip${w.id === state.activeWorkspaceId ? " active" : ""}`;
-      btn.dataset.focusKey = `space-top:${w.id}`;
-      btn.title = w.name;
-      btn.appendChild(spaceIconNode(w));
-      const name = document.createElement("span");
-      name.className = "ws-name";
-      name.textContent = w.name;
-      btn.appendChild(name);
-      btn.addEventListener("click", () => switchWorkspace(w.id));
-      return btn;
-    }));
-}
-
-async function switchWorkspace(id) {
-  if (id === state.activeWorkspaceId) return;
-  await post("/api/workspace", { id });
-  syncState();
-}
-
-function startRenameSpace(btn, workspace) {
-  if (state.layout === "collapsed") return;
-  state.editingSpaceId = workspace.id;
-  const nameSpan = btn.querySelector(".ws-name");
-  const input = document.createElement("input");
-  input.className = "ws-rename-input";
-  input.value = workspace.name;
-  input.setAttribute("aria-label", "Rename space");
-  nameSpan.replaceWith(input);
-  input.focus();
-  input.select();
-  let done = false;
-  const finish = async (commit) => {
-    if (done) return;
-    done = true;
-    state.editingSpaceId = null;
-    signatures.delete("spaces");
-    signatures.delete("spaces-top");
-    const name = input.value.trim();
-    if (commit && name && name !== workspace.name) {
-      await post("/api/spaces", { action: "rename", id: workspace.id, name });
-    }
-    syncState();
-    renderSpaces();
-  };
-  input.addEventListener("keydown", (e) => {
-    e.stopPropagation();
-    if (e.key === "Enter") finish(true);
-    else if (e.key === "Escape") finish(false);
-  });
-  input.addEventListener("blur", () => finish(true));
-  input.addEventListener("click", (e) => e.stopPropagation());
 }
 
 function tabData() {
@@ -788,9 +690,8 @@ function renderTabs() {
       actions.append(splitBtn, closeBtn);
       li.appendChild(actions);
 
-      li.addEventListener("click", () => {
-        if (tab.id !== activeId) activateTab(tab.id);
-      });
+      li.addEventListener("click", () => activateTab(tab.id));
+      li.addEventListener("dblclick", (e) => e.preventDefault());
       li.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
@@ -827,9 +728,8 @@ function renderTabs() {
         closeTab(tab.id);
       });
       btn.appendChild(closeBtn);
-      btn.addEventListener("click", () => {
-        if (tab.id !== activeId) activateTab(tab.id);
-      });
+      btn.addEventListener("click", () => activateTab(tab.id));
+      btn.addEventListener("dblclick", (e) => e.preventDefault());
       btn.addEventListener("auxclick", (e) => {
         if (e.button !== 1) return;
         e.preventDefault();
@@ -1079,11 +979,6 @@ async function pinCurrent() {
   syncState();
 }
 el("pin-current-btn").addEventListener("click", pinCurrent);
-
-el("new-space-btn").addEventListener("click", async () => {
-  await post("/api/spaces", { action: "create", name: "" });
-  syncState();
-});
 
 async function toggleBookmark() {
   const tab = activeTab();

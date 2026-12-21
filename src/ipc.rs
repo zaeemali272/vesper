@@ -773,7 +773,12 @@ pub fn dispatch_request(
                         }
                     }
                     "activate" => {
-                        if state.activate_tab(&req.tab_id).is_some()
+                        let already_active = state
+                            .active_tab()
+                            .map(|t| t.id == req.tab_id)
+                            .unwrap_or(false);
+                        if !already_active
+                            && state.activate_tab(&req.tab_id).is_some()
                             && let Some(tab) = state.active_tab().cloned()
                         {
                             commands.push(UiCommand::ActivateTab {

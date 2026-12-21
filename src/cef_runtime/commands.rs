@@ -58,6 +58,16 @@ fn load_in_tab(shell: &mut Shell, tab_id: &str, url: &str) {
 }
 
 fn activate(shell: &mut Shell, tab_id: &str, workspace_id: &str, url: &str, load: bool) {
+    // Clicking the already-active tab must be a complete no-op: no
+    // visibility toggling, no reorder, no focus steal — all of which
+    // looked/felt like a reload.
+    if !load
+        && shell.active_tab.as_deref() == Some(tab_id)
+        && shell.shown.iter().any(|id| id == tab_id)
+        && shell.tabs.contains_key(tab_id)
+    {
+        return;
+    }
     let created = shell.ensure_tab(tab_id, workspace_id, url);
     if load && !created {
         load_in_tab(shell, tab_id, url);

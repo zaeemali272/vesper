@@ -167,9 +167,7 @@ body[data-layout="collapsed"] .nav-controls,
 body[data-layout="collapsed"] #sidebar-url-form,
 body[data-layout="collapsed"] #sidebar-find-form,
 body[data-layout="collapsed"] .section-header,
-body[data-layout="collapsed"] #new-space-btn,
 body[data-layout="collapsed"] #pin-current-btn { display: none !important; }
-body[data-layout="collapsed"] .spaces-row { display: none !important; }
 body[data-layout="collapsed"] .tabs-row { justify-content: center; }
 body[data-layout="collapsed"] .tabs-row .section-header { display: none; }
 body[data-layout="collapsed"] .section { align-items: center; width: 100%; }
@@ -226,54 +224,6 @@ body[data-layout="collapsed"] .essentials-grid {
 }
 body[data-layout="collapsed"] .essential-tile { width: 32px; height: 32px; padding: 0; }
 body[data-layout="collapsed"] .essential-tile .tile-label { display: none; }
-
-/* spaces */
-.workspace-list { display: flex; flex-direction: column; gap: 2px; width: 100%; }
-body[data-layout="collapsed"] .workspace-list { align-items: center; }
-.workspace-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 30px;
-  background: transparent;
-  color: var(--muted);
-  border: 1px solid transparent;
-  border-radius: 8px;
-  padding: 0 8px;
-  cursor: pointer;
-  font-size: 12.5px;
-  text-align: left;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-.workspace-btn:hover { background: var(--surface-hover); color: var(--text); }
-.workspace-btn.active { background: var(--accent-tint); color: var(--text); }
-.workspace-btn .ws-name {
-  flex: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-body[data-layout="collapsed"] .workspace-btn {
-  width: 32px;
-  height: 32px;
-  justify-content: center;
-  padding: 0;
-  border-radius: var(--radius);
-}
-body[data-layout="collapsed"] .workspace-btn .ws-name { display: none; }
-.ws-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
-.ws-rename-input {
-  flex: 1;
-  min-width: 0;
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
-  border-radius: 6px;
-  padding: 3px 6px;
-  font-size: 12.5px;
-  font-family: inherit;
-}
 
 /* tabs */
 .tab-list {
@@ -483,31 +433,13 @@ body[data-layout="collapsed"] .sidebar-footer .core-status { display: none; }
   gap: 1px;
   flex-shrink: 0;
 }
-.topbar-workspaces { display: flex; gap: 3px; margin-left: 5px; min-width: 0; max-width: 300px; overflow: hidden; }
-.workspace-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 8px;
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-.workspace-chip:hover { background: var(--surface-hover); color: var(--text); }
-.workspace-chip.active { background: var(--accent-tint); color: var(--text); }
-
 .topbar-tabs {
   display: flex;
   align-items: center;
   gap: 3px;
   flex: 0 1 auto;
   min-width: 0;
-  max-width: min(34%, 520px);
+  max-width: min(42%, 600px);
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -550,10 +482,6 @@ body[data-layout="vertical"] .horiz-only { display: none !important; }
 @media (max-width: 720px) {
   .wide-only { display: none !important; }
   .topbar-url-form, .topbar-find-form { min-width: 120px; }
-}
-@media (max-width: 900px) {
-  .workspace-chip .ws-name { display: none; }
-  .workspace-chip { padding: 0 7px; }
 }
 
 /* ---------- drawer (floating overlay panel) ---------- */
@@ -997,7 +925,7 @@ body, .sidebar, .topbar, .drawer, .settings-page, .settings-card,
   transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
 }
 .icon-btn, .chip-btn, .action-btn, .layout-chip, .segment, .drawer-tab,
-.workspace-btn, .workspace-chip, .tab-item, .topbar-tab, .entry-item,
+.tab-item, .topbar-tab, .entry-item,
 .essential-tile, .power-btn {
   transition: background-color 140ms ease, color 140ms ease,
     border-color 140ms ease, transform 120ms ease, opacity 140ms ease;
