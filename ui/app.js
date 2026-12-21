@@ -1794,6 +1794,7 @@ function toggleBrowserMenu() {
     ["Adblock", "", () => openDrawer("adblock")],
     null,
     ["Find in page", "Ctrl+F", () => openFindBar()],
+    ["Picture in picture", "Alt+P", () => post("/api/shortcut", { action: "pip" })],
     ["Zoom in", "Ctrl+=", () => post("/api/zoom", { level: 0.5 })],
     ["Zoom out", "Ctrl+-", () => post("/api/zoom", { level: -0.5 })],
     ["Reset zoom", "Ctrl+0", () => post("/api/zoom", { level: 0 })],

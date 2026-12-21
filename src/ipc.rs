@@ -1503,6 +1503,9 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                         });
                         focus = true;
                     }
+                    "pip" => {
+                        commands.push(UiCommand::NavAction("pip".into()));
+                    }
                     "tab-search" => {
                         commands.push(UiCommand::Popup {
                             kind: "tabsearch".into(),

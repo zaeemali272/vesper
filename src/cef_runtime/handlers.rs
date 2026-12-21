@@ -999,6 +999,10 @@ wrap_keyboard_handler! {
                 with_shell(commands::close_window); // Ctrl+Q
                 return 1;
             }
+            if alt && key == 0x50 {
+                with_shell(commands::pip_active); // Alt+P picture-in-picture
+                return 1;
+            }
             if alt && key == 0x24 {
                 return shortcut("new-tab"); // Alt+Home
             }

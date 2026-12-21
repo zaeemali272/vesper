@@ -325,7 +325,13 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             super::layout::update_corner_images(shell);
             apply_layout(shell);
         }
-        UiCommand::NavAction(action) => nav_action(shell, action),
+        UiCommand::NavAction(action) => {
+            if action == "pip" {
+                pip_active(shell);
+            } else {
+                nav_action(shell, action);
+            }
+        }
         UiCommand::Zoom(delta) => zoom_active(shell, *delta),
         UiCommand::Find {
             query,
@@ -374,6 +380,18 @@ pub(crate) fn nav_action(shell: &Shell, action: &str) {
 pub(crate) fn find_step(shell: &mut Shell, forward: bool) {
     if let Some(host) = shell.active_browser().and_then(|b| b.host()) {
         host.find(None, if forward { 1 } else { 0 }, 0, 1);
+    }
+}
+
+pub(crate) fn pip_active(shell: &mut Shell) {
+    if let Some(frame) = shell.active_browser().and_then(|b| b.main_frame()) {
+        frame.execute_java_script(
+            Some(&CefString::from(
+                "(() => { const v = document.querySelector('video');                  if (!v) return;                  if (document.pictureInPictureElement) { document.exitPictureInPicture(); }                  else if (v.requestPictureInPicture) { v.requestPictureInPicture().catch(() => {}); } })();",
+            )),
+            None,
+            0,
+        );
     }
 }
 
