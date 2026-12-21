@@ -1185,11 +1185,12 @@ body[data-role="popup"] #drawer, body[data-role="popup"] #settings-page,
 body[data-role="popup"] #newtab-page { display: none !important; }
 body[data-role="popup"] .app { background: transparent; }
 body[data-role="popup"] .browser-menu {
-  position: static; width: 100%; box-sizing: border-box; max-height: 100vh; overflow-y: auto;
+  position: fixed; top: 0; left: 0; right: 0; width: auto; box-sizing: border-box;
+  max-height: 100vh; overflow-y: auto;
   background: var(--surface); border-radius: 14px;
 }
 .popup-suggest {
-  position: static; width: 100%; box-sizing: border-box;
+  position: fixed; top: 0; left: 0; right: 0; box-sizing: border-box;
   max-height: 100vh; overflow-y: auto;
   background: var(--surface); border-radius: 14px;
 }

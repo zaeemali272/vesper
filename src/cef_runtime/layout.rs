@@ -174,9 +174,9 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
     // Drawer overlay tracks the frame background and, while open, the
     // sidebar/topbar edge (layout changes, window resizes).
     let drawer_v: View = (&shell.drawer_view).into();
-    drawer_v.set_background_color(bg);
+    drawer_v.set_background_color(0);
     let popup_v: View = (&shell.popup_view).into();
-    popup_v.set_background_color(bg);
+    popup_v.set_background_color(0);
     if shell.drawer_open {
         position_drawer(shell);
     }

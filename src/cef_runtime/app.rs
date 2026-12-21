@@ -316,10 +316,16 @@ wrap_browser_process_handler! {
                 None,
                 Some(&mut sidebar_delegate),
             );
+            // Transparent browser background: the floating panel's
+            // rounded corners must show the page, not a black rectangle.
+            let overlay_settings = BrowserSettings {
+                background_color: 0,
+                ..Default::default()
+            };
             let drawer_view = browser_view_create(
                 Some(&mut drawer_client),
                 Some(&drawer_url),
-                Some(&settings),
+                Some(&overlay_settings),
                 None,
                 None,
                 Some(&mut drawer_delegate),
@@ -327,7 +333,7 @@ wrap_browser_process_handler! {
             let popup_view = browser_view_create(
                 Some(&mut popup_client),
                 Some(&popup_url),
-                Some(&settings),
+                Some(&overlay_settings),
                 None,
                 None,
                 Some(&mut popup_delegate),
