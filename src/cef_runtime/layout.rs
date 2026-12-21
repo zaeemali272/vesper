@@ -341,7 +341,7 @@ wrap_browser_view_delegate! {
     }
 }
 
-pub(crate) const CORNER_RADIUS: i32 = 14;
+pub(crate) const CORNER_RADIUS: i32 = 16;
 
 /// Build a 4x4-supersampled anti-aliased RGBA quarter-circle mask image
 /// at 1x (`14x14`) and 2x (`28x28`) in the given ARGB frame colour.
