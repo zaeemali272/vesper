@@ -9,7 +9,7 @@
 const LAYOUT_MODES = ["vertical", "horizontal", "hybrid", "collapsed"];
 const queryParams = new URLSearchParams(window.location.search);
 const roleParam = queryParams.get("role");
-const role = ["topbar", "drawer", "hover", "settings", "corner"].includes(roleParam) ? roleParam : "sidebar";
+const role = ["topbar", "drawer", "hover", "settings", "corner", "newtab"].includes(roleParam) ? roleParam : "sidebar";
 if (role === "hover") {
   // Invisible edge strip: touching it reveals the auto-hidden bar.
   document.documentElement.style.background = "transparent";
@@ -353,6 +353,44 @@ async function syncStats() {
     renderAdblockPanel();
     renderAllowlist();
     renderDownloads();
+    const findText = data.find_count > 0
+      ? `${data.find_ordinal || 0}/${data.find_count}` : "";
+    document.querySelectorAll(".find-count").forEach((node) => {
+      if (node.textContent !== findText) node.textContent = findText;
+    });
+    const zoomChip = el("zoom-chip");
+    if (zoomChip) {
+      const pct = data.zoom_percent || 100;
+      zoomChip.textContent = `${pct}%`;
+      zoomChip.classList.toggle("hidden", pct === 100 || role === "drawer");
+    }
+    const banner = el("permission-banner");
+    if (banner) {
+      const pending = data.pending_permission;
+      if (pending && role !== "drawer") {
+        el("permission-text").textContent =
+          `${pending[0]} wants to use your ${pending[1]}`;
+        banner.classList.remove("hidden");
+      } else {
+        banner.classList.add("hidden");
+      }
+    }
+    const shelf = el("download-shelf");
+    if (shelf) {
+      const active = state.downloads.find((d) => !d.complete);
+      const recent = state.downloads[0];
+      if (active && role !== "drawer") {
+        shelf.textContent = `Downloading ${active.file_name} · ${Math.max(0, Math.min(100, active.percent || 0))}%`;
+        shelf.classList.remove("hidden");
+      } else if (recent?.complete && shelf.dataset.doneFor !== recent.path && role !== "drawer") {
+        shelf.textContent = `Downloaded ${recent.file_name}`;
+        shelf.dataset.doneFor = recent.path;
+        shelf.classList.remove("hidden");
+        setTimeout(() => shelf.classList.add("hidden"), 6000);
+      } else if (!active) {
+        shelf.classList.add("hidden");
+      }
+    }
     syncUrlInputs();
     syncBookmarkButtons();
   } catch {
@@ -603,7 +641,8 @@ function renderLayoutChips() {
 
 function syncUrlInputs() {
   const tab = activeTab();
-  const url = state.liveUrl || (tab ? tab.url : "");
+  let url = state.liveUrl || (tab ? tab.url : "");
+  if (url.includes("role=newtab")) url = "";
   for (const input of [sidebarUrlInput, topbarUrlInput]) {
     if (document.activeElement !== input && input.value !== url) input.value = url;
   }
@@ -765,6 +804,7 @@ function entryItem({ title, sub, meta, metaDone, url, staticItem }) {
   const li = document.createElement("li");
   li.className = `entry-item${staticItem ? " static" : ""}`;
   if (url) li.title = url;
+  if (url && /^https?:\/\//.test(url)) li.appendChild(faviconNode(url, title));
   const main = document.createElement("div");
   main.className = "entry-main";
   const titleEl = document.createElement("span");
@@ -840,14 +880,30 @@ function renderDownloads() {
   renderList(el("downloads-list"), "downloads", state.downloads, () =>
     state.downloads.length === 0
       ? [emptyState("No downloads yet")]
-      : state.downloads.map((dl) => entryItem({
-          title: dl.file_name,
-          sub: dl.path || "",
-          meta: dl.complete ? "Done" : `${Math.max(0, Math.min(100, dl.percent || 0))}%`,
-          metaDone: !!dl.complete,
-          url: dl.path || "",
-          staticItem: true,
-        })));
+      : state.downloads.map((dl) => {
+          const li = entryItem({
+            title: dl.file_name,
+            sub: dl.path || "",
+            meta: dl.complete ? "Done" : `${Math.max(0, Math.min(100, dl.percent || 0))}%`,
+            metaDone: !!dl.complete,
+            staticItem: true,
+          });
+          if (dl.complete && dl.path) {
+            const actions = document.createElement("span");
+            actions.className = "dl-actions";
+            for (const [label, folder] of [["Open", false], ["Folder", true]]) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "chip-btn";
+              btn.textContent = label;
+              btn.addEventListener("click", () =>
+                post("/api/open-path", { path: dl.path, folder }));
+              actions.appendChild(btn);
+            }
+            li.appendChild(actions);
+          }
+          return li;
+        }));
 }
 
 /* ---------------- drawer (floating overlay) ----------------
@@ -1607,3 +1663,47 @@ function attachSuggestions(prefix) {
 }
 attachSuggestions("sidebar");
 attachSuggestions("topbar");
+
+/* Permission banner, zoom chip, download shelf, new tab page. */
+el("permission-allow")?.addEventListener("click", () => {
+  el("permission-banner").classList.add("hidden");
+  post("/api/permission", { allow: true });
+});
+el("permission-block")?.addEventListener("click", () => {
+  el("permission-banner").classList.add("hidden");
+  post("/api/permission", { allow: false });
+});
+el("zoom-chip")?.addEventListener("click", () => post("/api/zoom", { level: 0 }));
+el("download-shelf")?.addEventListener("click", () => openDrawer("downloads"));
+if (role === "newtab") {
+  el("newtab-search-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    navigate(el("newtab-search-input").value);
+  });
+  const renderShortcuts = () => {
+    const wrap = el("newtab-shortcuts");
+    wrap.textContent = "";
+    const seen = new Set();
+    const items = [];
+    for (const item of [...state.bookmarks, ...state.history]) {
+      const host = hostOf(item.url);
+      if (!host || seen.has(host)) continue;
+      seen.add(host);
+      items.push(item);
+      if (items.length >= 8) break;
+    }
+    for (const item of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "newtab-shortcut";
+      btn.appendChild(faviconNode(item.url, item.title));
+      const label = document.createElement("span");
+      label.textContent = item.title || hostOf(item.url);
+      btn.appendChild(label);
+      btn.addEventListener("click", () => navigate(item.url));
+      wrap.appendChild(btn);
+    }
+  };
+  setInterval(renderShortcuts, 1500);
+  renderShortcuts();
+}

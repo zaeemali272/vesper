@@ -44,6 +44,7 @@
 
         <form id="sidebar-find-form" class="url-form find-form hidden" autocomplete="off">
           <input id="sidebar-find-input" class="url-input find-input" type="text" placeholder="Find in page" autocomplete="off" spellcheck="false" aria-label="Find in page" />
+          <span class="find-count" aria-live="polite"></span>
           <button type="button" class="icon-btn small find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 14.5 6-6 6 6"/></svg>
           </button>
@@ -133,6 +134,7 @@
 
         <form id="topbar-find-form" class="url-form find-form topbar-find-form hidden" autocomplete="off">
           <input id="topbar-find-input" class="url-input find-input" type="text" placeholder="Find in page" autocomplete="off" spellcheck="false" aria-label="Find in page" />
+          <span class="find-count" aria-live="polite"></span>
           <button type="button" class="icon-btn small find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 14.5 6-6 6 6"/></svg>
           </button>
@@ -439,6 +441,25 @@
           </section>
         </div>
       </main>
+
+      <!-- New tab page (?role=newtab) -->
+      <main id="newtab-page" class="newtab-page" aria-label="New tab">
+        <div class="newtab-inner">
+          <h1 class="newtab-logo">Vesper</h1>
+          <form id="newtab-search-form" class="newtab-search" autocomplete="off">
+            <input id="newtab-search-input" type="text" placeholder="Search or enter address" autocomplete="off" spellcheck="false" aria-label="Search or enter address" autofocus />
+          </form>
+          <div id="newtab-shortcuts" class="newtab-shortcuts"></div>
+        </div>
+      </main>
+
+      <div id="permission-banner" class="permission-banner hidden" role="alertdialog" aria-label="Site permission request">
+        <span id="permission-text"></span>
+        <button id="permission-allow" type="button" class="chip-btn">Allow</button>
+        <button id="permission-block" type="button" class="chip-btn danger-chip">Block</button>
+      </div>
+      <button id="download-shelf" type="button" class="download-shelf hidden" title="Open downloads"></button>
+      <button id="zoom-chip" type="button" class="zoom-chip hidden" title="Reset zoom (Ctrl+0)"></button>
     </div>
 
     <script>window.__VESPER_TOKEN__ = "__VESPER_TOKEN__";</script>

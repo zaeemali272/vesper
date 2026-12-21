@@ -9,24 +9,28 @@ use cef::rc::Rc as _;
 use cef::{
     BeforeDownloadCallback, Browser, BrowserSettings, Callback, CefString, Client,
     ContextMenuHandler, ContextMenuMediaType, ContextMenuParams, DictionaryValue, DisplayHandler,
-    DownloadHandler, DownloadItem, DownloadItemCallback, EventFlags, Frame,
+    DownloadHandler, DownloadItem, DownloadItemCallback, Errorcode, EventFlags, FindHandler, Frame,
     ImplBeforeDownloadCallback, ImplBrowser, ImplBrowserHost, ImplClient, ImplContextMenuHandler,
-    ImplContextMenuParams, ImplDisplayHandler, ImplDownloadHandler, ImplDownloadItem, ImplFrame,
-    ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, ImplMenuModel, ImplRequest,
-    ImplRequestHandler, ImplResourceRequestHandler, KeyEvent, KeyEventType, KeyboardHandler,
-    LifeSpanHandler, LoadHandler, MenuId, MenuModel, Point, PopupFeatures, Request, RequestHandler,
-    ResourceRequestHandler, ResourceType, ReturnValue, TransitionType, WindowInfo,
-    WindowOpenDisposition, WrapClient, WrapContextMenuHandler, WrapDisplayHandler,
-    WrapDownloadHandler, WrapKeyboardHandler, WrapLifeSpanHandler, WrapLoadHandler,
-    WrapRequestHandler, WrapResourceRequestHandler, wrap_client, wrap_context_menu_handler,
-    wrap_display_handler, wrap_download_handler, wrap_keyboard_handler, wrap_life_span_handler,
-    wrap_load_handler, wrap_request_handler, wrap_resource_request_handler,
+    ImplContextMenuParams, ImplDisplayHandler, ImplDownloadHandler, ImplDownloadItem,
+    ImplFindHandler, ImplFrame, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler,
+    ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler, ImplPermissionPromptCallback,
+    ImplRequest, ImplRequestHandler, ImplResourceRequestHandler, KeyEvent, KeyEventType,
+    KeyboardHandler, LifeSpanHandler, LoadHandler, MediaAccessCallback, MenuId, MenuModel,
+    PermissionHandler, PermissionPromptCallback, PermissionRequestResult, Point, PopupFeatures,
+    Request, RequestHandler, ResourceRequestHandler, ResourceType, ReturnValue, TransitionType,
+    WindowInfo, WindowOpenDisposition, WrapClient, WrapContextMenuHandler, WrapDisplayHandler,
+    WrapDownloadHandler, WrapFindHandler, WrapKeyboardHandler, WrapLifeSpanHandler,
+    WrapLoadHandler, WrapPermissionHandler, WrapRequestHandler, WrapResourceRequestHandler,
+    wrap_client, wrap_context_menu_handler, wrap_display_handler, wrap_download_handler,
+    wrap_find_handler, wrap_keyboard_handler, wrap_life_span_handler, wrap_load_handler,
+    wrap_permission_handler, wrap_request_handler, wrap_resource_request_handler,
 };
 use directories::UserDirs;
 
 use crate::ipc::{
-    ADBLOCK_ENABLED, BLOCKED_COUNT, DOWNLOADS, DownloadEntry, HTTPS_ONLY_ENABLED, LiveEvent,
-    STRIP_PARAMS_ENABLED, send_live_event, shared_privacy, site_allowlisted,
+    ADBLOCK_ENABLED, BLOCKED_COUNT, DOWNLOADS, DownloadEntry, FIND_RESULT, HTTPS_ONLY_ENABLED,
+    LiveEvent, PENDING_PERMISSION, STRIP_PARAMS_ENABLED, send_live_event, shared_privacy,
+    site_allowlisted,
 };
 use crate::privacy::sanitize_with;
 
@@ -60,6 +64,12 @@ wrap_client! {
         }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(VesperRequestHandler::new())
+        }
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(VesperFindHandler::new())
+        }
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(VesperPermissionHandler::new())
         }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(VesperContextMenuHandler::new(
@@ -455,6 +465,198 @@ wrap_load_handler! {
             }
             inject_page_styles(frame, &url);
         }
+
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            let Some(frame) = frame else { return };
+            if frame.is_main() == 0 || self.tab_id.is_empty() {
+                return;
+            }
+            let code = error_code.get_raw();
+            // -3 = aborted (user navigation / our own redirects): not an error.
+            if code == -3 {
+                return;
+            }
+            let url = failed_url.map(|u| u.to_string()).unwrap_or_default();
+            if url.is_empty() || url.starts_with("data:") || is_chrome_url(&url) {
+                return;
+            }
+            let text = error_text.map(|t| t.to_string()).unwrap_or_default();
+            let esc = |v: &str| {
+                v.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+            };
+            let (title, hint) = match code {
+                -105 | -106 => (
+                    "This site can't be reached",
+                    "Check the address, or your internet connection.",
+                ),
+                -107 | -212..=-200 => (
+                    "Your connection is not private",
+                    "The site's certificate could not be verified.",
+                ),
+                -102 => ("Connection refused", "The site refused the connection."),
+                -118 => ("Connection timed out", "The site took too long to respond."),
+                _ => ("This page couldn't load", "Something went wrong loading this page."),
+            };
+            let html = format!(
+                "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title>                 <style>body{{background:#0c0f10;color:#e8ecea;font-family:system-ui,sans-serif;                 display:grid;place-items:center;min-height:100vh;margin:0}}                 main{{max-width:520px;padding:32px}}                 h1{{font-size:26px;margin:0 0 10px}}p{{color:#9aa5a0;line-height:1.55}}                 code{{color:#8fd0a8;word-break:break-all}}                 a{{display:inline-block;margin-top:18px;background:#8fd0a8;color:#0c0f10;                 padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:600}}                 small{{display:block;margin-top:16px;color:#5f6a66}}</style></head>                 <body><main><h1>{title}</h1><p>{hint}</p><p><code>{}</code></p>                 <a href='{}'>Try again</a><small>{} ({code})</small></main></body></html>",
+                esc(&url),
+                esc(&url),
+                esc(&text),
+            );
+            let encoded = html
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        (b as char).to_string()
+                    }
+                    _ => format!("%{b:02X}"),
+                })
+                .collect::<String>();
+            frame.load_url(Some(&CefString::from(
+                format!("data:text/html;charset=utf-8,{encoded}").as_str(),
+            )));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- find
+
+wrap_find_handler! {
+    struct VesperFindHandler {}
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&cef::Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            _final_update: ::std::os::raw::c_int,
+        ) {
+            if let Ok(mut result) = FIND_RESULT.lock() {
+                *result = (count, active_match_ordinal);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- permissions
+
+/// The one pending permission callback (media or generic prompt).
+pub(crate) enum PendingCallback {
+    Media(MediaAccessCallback, u32),
+    Prompt(PermissionPromptCallback),
+}
+// SAFETY: only touched on the CEF UI thread via command tasks.
+unsafe impl Send for PendingCallback {}
+
+pub(crate) static PENDING_CALLBACK: std::sync::Mutex<Option<PendingCallback>> =
+    std::sync::Mutex::new(None);
+
+fn permission_label(bits: u32) -> String {
+    // cef_media_access_permission_types_t / cef_permission_request_types_t
+    let mut parts = Vec::new();
+    if bits & (1 << 0) != 0 {
+        parts.push("microphone");
+    }
+    if bits & (1 << 1) != 0 {
+        parts.push("camera");
+    }
+    if bits & (1 << 2) != 0 {
+        parts.push("pan/tilt/zoom");
+    }
+    if bits & (1 << 3) != 0 {
+        parts.push("location");
+    }
+    if bits & (1 << 4) != 0 {
+        parts.push("notifications");
+    }
+    if bits & (1 << 5) != 0 {
+        parts.push("midi");
+    }
+    if bits & (1 << 6) != 0 {
+        parts.push("clipboard");
+    }
+    if parts.is_empty() {
+        "a device permission".to_string()
+    } else {
+        parts.join(" and ")
+    }
+}
+
+wrap_permission_handler! {
+    struct VesperPermissionHandler {}
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else { return 0 };
+            let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            if let Ok(mut slot) = PENDING_CALLBACK.lock() {
+                *slot = Some(PendingCallback::Media(callback.clone(), requested_permissions));
+            }
+            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
+                *pending = Some((origin, permission_label(requested_permissions)));
+            }
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else { return 0 };
+            let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            if let Ok(mut slot) = PENDING_CALLBACK.lock() {
+                *slot = Some(PendingCallback::Prompt(callback.clone()));
+            }
+            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
+                *pending = Some((origin, permission_label(requested_permissions)));
+            }
+            1
+        }
+    }
+}
+
+/// Resolve the pending permission prompt from the chrome UI decision.
+pub(crate) fn resolve_permission(allow: bool) {
+    let callback = PENDING_CALLBACK
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    match callback {
+        Some(PendingCallback::Media(cb, bits)) => {
+            cb.cont(if allow { bits } else { 0 });
+        }
+        Some(PendingCallback::Prompt(cb)) => {
+            cb.cont(if allow {
+                PermissionRequestResult::ACCEPT
+            } else {
+                PermissionRequestResult::DENY
+            });
+        }
+        None => {}
     }
 }
 

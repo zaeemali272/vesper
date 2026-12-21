@@ -36,6 +36,12 @@ pub static LOADING_TABS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Per-site adblock allowlist (hosts), mirrored from persisted state so
 /// the CEF IO thread can check it without touching core state.
 pub static ADBLOCK_ALLOWLIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// (count, active ordinal) from the CEF find handler.
+pub static FIND_RESULT: Mutex<(i32, i32)> = Mutex::new((0, 0));
+/// Active tab zoom percent (100 = normal).
+pub static ZOOM_PERCENT: AtomicUsize = AtomicUsize::new(100);
+/// Pending site permission prompt: (origin, human label).
+pub static PENDING_PERMISSION: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 pub fn host_of(url: &str) -> String {
     url.split("://")
@@ -132,6 +138,9 @@ pub enum UiCommand {
     /// fits (the view is only 46px tall; the dropdown would clip).
     SuggestExpand {
         height: i32,
+    },
+    PermissionDecision {
+        allow: bool,
     },
     NavAction(String),
     Zoom(f64),
@@ -283,6 +292,10 @@ struct StatsResponse {
     rule_count: usize,
     adblock_allowlist: Vec<String>,
     loading_tabs: Vec<String>,
+    find_count: i32,
+    find_ordinal: i32,
+    zoom_percent: usize,
+    pending_permission: Option<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -591,6 +604,10 @@ pub fn dispatch_request(
                     .map(|l| l.clone())
                     .unwrap_or_default(),
                 loading_tabs: LOADING_TABS.lock().map(|l| l.clone()).unwrap_or_default(),
+                find_count: FIND_RESULT.lock().map(|f| f.0).unwrap_or(0),
+                find_ordinal: FIND_RESULT.lock().map(|f| f.1).unwrap_or(0),
+                zoom_percent: ZOOM_PERCENT.load(Ordering::Relaxed),
+                pending_permission: PENDING_PERMISSION.lock().ok().and_then(|p| p.clone()),
             };
             json_ok(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()))
         }
@@ -747,7 +764,7 @@ pub fn dispatch_request(
                 match req.action.as_str() {
                     "create" => {
                         let raw = if req.url.is_empty() {
-                            "https://duckduckgo.com".to_string()
+                            "http://127.0.0.1:7879/?role=newtab".to_string()
                         } else {
                             req.url.clone()
                         };
@@ -839,6 +856,48 @@ pub fn dispatch_request(
                     height: req.height.clamp(0, 420),
                 },
             );
+            json_ok("{}".into())
+        }
+        ("POST", "/api/permission") => {
+            #[derive(Deserialize)]
+            struct PermRequest {
+                allow: bool,
+            }
+            let req =
+                serde_json::from_str::<PermRequest>(body).unwrap_or(PermRequest { allow: false });
+            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
+                *pending = None;
+            }
+            send_cmd(ctx, UiCommand::PermissionDecision { allow: req.allow });
+            json_ok("{}".into())
+        }
+        ("POST", "/api/open-path") => {
+            #[derive(Deserialize)]
+            struct OpenRequest {
+                path: String,
+                #[serde(default)]
+                folder: bool,
+            }
+            let Ok(req) = serde_json::from_str::<OpenRequest>(body) else {
+                return bad_request();
+            };
+            // Only paths Vesper itself downloaded may be opened.
+            let known = DOWNLOADS
+                .lock()
+                .map(|list| list.iter().any(|d| d.path == req.path))
+                .unwrap_or(false);
+            if !known {
+                return bad_request();
+            }
+            let target = if req.folder {
+                std::path::Path::new(&req.path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(req.path.clone())
+            } else {
+                req.path.clone()
+            };
+            let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
             json_ok("{}".into())
         }
         ("POST", "/api/nav-action") => {
@@ -1295,8 +1354,10 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                         }
                     }
                     "new-tab" => {
-                        let tab =
-                            state.create_tab("https://duckduckgo.com".into(), "New Tab".into());
+                        let tab = state.create_tab(
+                            "http://127.0.0.1:7879/?role=newtab".into(),
+                            "New Tab".into(),
+                        );
                         commands.push(UiCommand::OpenTab {
                             tab_id: tab.id,
                             workspace_id: state.active_workspace_id.clone(),

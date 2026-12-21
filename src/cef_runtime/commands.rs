@@ -264,6 +264,9 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                 apply_layout(shell);
             }
         }
+        UiCommand::PermissionDecision { allow } => {
+            super::handlers::resolve_permission(*allow);
+        }
         UiCommand::SetFrameBg(argb) => {
             shell.frame_bg = *argb;
             super::layout::update_corner_images(shell);
@@ -325,6 +328,10 @@ pub(crate) fn zoom_active(shell: &mut Shell, delta: f64) {
         (shell.zoom.get(&tab_id).copied().unwrap_or(0.0) + delta).clamp(-3.0, 4.0)
     };
     shell.zoom.insert(tab_id, level);
+    crate::ipc::ZOOM_PERCENT.store(
+        (100.0 * 1.2f64.powf(level)).round() as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if let Some(host) = shell.active_browser().and_then(|b| b.host()) {
         host.set_zoom_level(level);
     }
