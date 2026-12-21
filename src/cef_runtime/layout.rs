@@ -442,7 +442,11 @@ pub(crate) fn update_corner_images(shell: &Shell) {
 /// mask overlays in the frame colour (Zen style). Content rect mirrors
 /// the insets in apply_layout: attached to sidebar/topbar, 8px frame on
 /// free sides.
+/// `LabelButton` has a ~6px horizontal internal border, so we widen the
+/// transparent overlay by `HPAD` on each side (shifted left by `HPAD`)
+/// so the 14x14 image renders completely unclipped at the exact corner.
 fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
+    const HPAD: i32 = 8;
     let win = shell.window.bounds();
     let left = if side_w > 0 || borderless { 0 } else { 8 };
     let top = if top_h > 0 || borderless { 0 } else { 8 };
@@ -460,9 +464,9 @@ fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
     for (overlay, (cx, cy)) in shell.corner_overlays.iter().zip(positions) {
         if let Some(overlay) = overlay {
             overlay.set_bounds(Some(&Rect {
-                x: cx,
+                x: cx - HPAD,
                 y: cy,
-                width: CORNER_RADIUS,
+                width: CORNER_RADIUS + HPAD * 2,
                 height: CORNER_RADIUS,
             }));
             overlay.set_visible(if borderless { 0 } else { 1 });
