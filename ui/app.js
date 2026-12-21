@@ -9,7 +9,7 @@
 const LAYOUT_MODES = ["vertical", "horizontal", "hybrid", "collapsed"];
 const queryParams = new URLSearchParams(window.location.search);
 const roleParam = queryParams.get("role");
-const role = ["topbar", "drawer", "hover", "settings"].includes(roleParam) ? roleParam : "sidebar";
+const role = ["topbar", "drawer", "hover", "settings", "corner"].includes(roleParam) ? roleParam : "sidebar";
 if (role === "hover") {
   // Invisible edge strip: touching it reveals the auto-hidden bar.
   document.documentElement.style.background = "transparent";
@@ -19,6 +19,18 @@ if (role === "hover") {
   document.addEventListener("mouseenter", () => {
     post("/api/hover-reveal", { panel, open: true });
   });
+}
+if (role === "corner") {
+  // 14px radial-gradient mask rounding one content corner (Zen style).
+  // Colour comes from the theme via the normal state poll below.
+  const pos = ["tl", "tr", "bl", "br"].includes(queryParams.get("pos"))
+    ? queryParams.get("pos") : "tl";
+  document.documentElement.style.background = "transparent";
+  document.body.style.background = "transparent";
+  document.body.innerHTML = "";
+  const mask = document.createElement("div");
+  mask.className = `corner-mask corner-${pos}`;
+  document.body.appendChild(mask);
 }
 document.body.dataset.role = role;
 

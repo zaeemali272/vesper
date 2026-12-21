@@ -63,7 +63,8 @@ wrap_window_delegate! {
         topbar_view: BrowserView,
         chrome_view: BrowserView,
         drawer_view: BrowserView,
-        hover_views: (BrowserView, BrowserView), // (sidebar edge, topbar edge)
+        // (hover strips: sidebar/topbar edge, corner masks tl/tr/bl/br)
+        overlay_views: ((BrowserView, BrowserView), [BrowserView; 4]),
         initial_view: Option<BrowserView>,
         initial_context: Option<cef::RequestContext>,
         initial: InitialState,
@@ -102,12 +103,19 @@ wrap_window_delegate! {
                 overlay.set_visible(0);
             }
             // Invisible edge hover targets for auto-hide (see layout.rs).
-            let mut hover_side_v: View = (&self.hover_views.0).into();
+            let mut hover_side_v: View = (&self.overlay_views.0.0).into();
             let hover_sidebar_overlay =
                 window.add_overlay_view(Some(&mut hover_side_v), DockingMode::CUSTOM, 1);
-            let mut hover_top_v: View = (&self.hover_views.1).into();
+            let mut hover_top_v: View = (&self.overlay_views.0.1).into();
             let hover_topbar_overlay =
                 window.add_overlay_view(Some(&mut hover_top_v), DockingMode::CUSTOM, 1);
+            // Corner masks rounding the content corners (layout.rs
+            // positions them; hidden in PiP/fullscreen).
+            let corner_overlays: [Option<cef::OverlayController>; 4] =
+                std::array::from_fn(|i| {
+                    let mut v: View = (&self.overlay_views.1[i]).into();
+                    window.add_overlay_view(Some(&mut v), DockingMode::CUSTOM, 1)
+                });
 
             let mut shell = Shell {
                 window: window.clone(),
@@ -119,6 +127,7 @@ wrap_window_delegate! {
                 drawer_overlay,
                 hover_sidebar_overlay,
                 hover_topbar_overlay,
+                corner_overlays,
                 tabs: Default::default(),
                 shown: Vec::new(),
                 active_tab: None,
@@ -316,24 +325,49 @@ wrap_browser_process_handler! {
                 },
             );
 
+            let corner_views: Option<[BrowserView; 4]> = {
+                let mut views = Vec::new();
+                for pos in ["tl", "tr", "bl", "br"] {
+                    let mut client = VesperClient::new(String::new(), String::new());
+                    let mut delegate = HoverDelegate::new();
+                    match browser_view_create(
+                        Some(&mut client),
+                        Some(&CefString::from(
+                            format!("http://127.0.0.1:{CHROME_PORT}/?role=corner&pos={pos}")
+                                .as_str(),
+                        )),
+                        Some(&hover_settings),
+                        None,
+                        None,
+                        Some(&mut delegate),
+                    ) {
+                        Some(view) => views.push(view),
+                        None => break,
+                    }
+                }
+                views.try_into().ok()
+            };
+
             if let (
                 Some(topbar_view),
                 Some(chrome_view),
                 Some(drawer_view),
                 Some(hover_sidebar_view),
                 Some(hover_topbar_view),
+                Some(corner_views),
             ) = (
                 topbar_view,
                 chrome_view,
                 drawer_view,
                 hover_sidebar_view,
                 hover_topbar_view,
+                corner_views,
             ) {
                 let mut delegate = VesperWindowDelegate::new(
                     topbar_view,
                     chrome_view,
                     drawer_view,
-                    (hover_sidebar_view, hover_topbar_view),
+                    ((hover_sidebar_view, hover_topbar_view), corner_views),
                     initial_view,
                     initial_context,
                     self.initial.clone(),
@@ -377,7 +411,7 @@ wrap_app! {
             // override. Dark mode follows the Vesper theme so native
             // context menus and prefers-color-scheme match the chrome
             // (light menus/pages under a dark theme was a bug).
-            let mut features = "WebUIDarkMode,OverlayScrollbar,TouchpadOverscrollHistoryNavigation"
+            let mut features = "WebUIDarkMode,OverlayScrollbar,TouchpadOverscrollHistoryNavigation,WaylandFractionalScaleV1"
                 .to_string();
             if std::env::var_os("VESPER_GPU_TWEAKS").is_some() {
                 features.push_str(",VaapiVideoDecoder");

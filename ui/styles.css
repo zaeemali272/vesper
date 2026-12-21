@@ -27,6 +27,8 @@ html, body {
   font-size: 13px;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 svg {
@@ -1051,3 +1053,11 @@ body:not(.loading) .entry-list .skeleton-row { display: block; }
 
 /* optimistic tab close fade */
 .tab-closing { opacity: 0 !important; transform: scale(0.96); pointer-events: none; }
+
+/* Corner masks: frame-colour radial gradient cutting each content
+   corner into a 14px radius, anti-aliased edge. */
+.corner-mask { position: fixed; inset: 0; pointer-events: none; }
+.corner-tl { background: radial-gradient(circle at bottom right, transparent 13px, var(--bg) 14px); }
+.corner-tr { background: radial-gradient(circle at bottom left, transparent 13px, var(--bg) 14px); }
+.corner-bl { background: radial-gradient(circle at top right, transparent 13px, var(--bg) 14px); }
+.corner-br { background: radial-gradient(circle at top left, transparent 13px, var(--bg) 14px); }

@@ -173,6 +173,7 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
         position_drawer(shell);
     }
     position_hover_strips(shell, top_h, side_w);
+    position_corners(shell, top_h, side_w, borderless);
 
     top_v.invalidate_layout();
     chrome_v.invalidate_layout();
@@ -333,6 +334,38 @@ wrap_browser_view_delegate! {
     impl BrowserViewDelegate {
         fn browser_runtime_style(&self) -> RuntimeStyle {
             RuntimeStyle::ALLOY
+        }
+    }
+}
+
+/// Round the page content corners with 14px radial-gradient masks in
+/// the frame colour (Zen style). Content rect mirrors the insets in
+/// apply_layout: attached to sidebar/topbar, 8px frame on free sides.
+fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
+    const R: i32 = 14;
+    let win = shell.window.bounds();
+    let left = if side_w > 0 || borderless { 0 } else { 8 };
+    let top = if top_h > 0 || borderless { 0 } else { 8 };
+    let frame = if borderless { 0 } else { 8 };
+    let x = side_w + left;
+    let y = top_h + top;
+    let w = (win.width - x - frame).max(0);
+    let h = (win.height - y - frame).max(0);
+    let positions = [
+        (x, y),
+        (x + w - R, y),
+        (x, y + h - R),
+        (x + w - R, y + h - R),
+    ];
+    for (overlay, (cx, cy)) in shell.corner_overlays.iter().zip(positions) {
+        if let Some(overlay) = overlay {
+            overlay.set_bounds(Some(&Rect {
+                x: cx,
+                y: cy,
+                width: R,
+                height: R,
+            }));
+            overlay.set_visible(if borderless { 0 } else { 1 });
         }
     }
 }

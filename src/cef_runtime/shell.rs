@@ -44,6 +44,10 @@ pub(crate) struct Shell {
     /// hidden the sidebar/topbar completely (0px — no squished strip).
     pub hover_sidebar_overlay: Option<OverlayController>,
     pub hover_topbar_overlay: Option<OverlayController>,
+    /// 14px corner-mask overlays (tl, tr, bl, br) that round the page
+    /// content corners Zen-style: CEF views are square, so a radial-
+    /// gradient mask in the frame colour cuts each corner.
+    pub corner_overlays: [Option<OverlayController>; 4],
     /// Live tab views by tab_id. Inactive views stay attached to the
     /// content panel but invisible, so per-tab history/scroll/form/
     /// media state survives switching and background tabs keep running
