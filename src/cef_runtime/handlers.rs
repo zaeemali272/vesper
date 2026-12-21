@@ -713,6 +713,15 @@ wrap_permission_handler! {
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else { return 0 };
             let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            let label = permission_label(requested_permissions);
+            if let Some(allow) = permission_decision(&origin, &label) {
+                callback.cont(if allow {
+                    PermissionRequestResult::ACCEPT
+                } else {
+                    PermissionRequestResult::DENY
+                });
+                return 1;
+            }
             if let Ok(mut slot) = PENDING_CALLBACK.lock() {
                 *slot = Some(PendingCallback::Prompt(callback.clone()));
             }
