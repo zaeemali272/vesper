@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use cef::rc::Rc as _;
 use cef::{
     AlphaType, AxisAlignment, BoxLayoutSettings, BrowserViewDelegate, Button, ButtonDelegate,
-    ButtonState, CefString, ColorType, Image, ImplBoxLayout, ImplBrowserViewDelegate, ImplButton,
-    ImplButtonDelegate, ImplImage, ImplLabelButton, ImplOverlayController, ImplPanel, ImplView,
-    ImplViewDelegate, Insets, LabelButton, Rect, RuntimeStyle, Size, View, WrapBrowserViewDelegate,
-    WrapButtonDelegate, image_create, label_button_create, wrap_browser_view_delegate,
-    wrap_button_delegate,
+    ButtonState, CefString, ColorType, HorizontalAlignment, Image, ImplBoxLayout,
+    ImplBrowserViewDelegate, ImplButton, ImplButtonDelegate, ImplImage, ImplLabelButton,
+    ImplOverlayController, ImplPanel, ImplView, ImplViewDelegate, Insets, LabelButton, Rect,
+    RuntimeStyle, Size, View, WrapBrowserViewDelegate, WrapButtonDelegate, image_create,
+    label_button_create, wrap_browser_view_delegate, wrap_button_delegate,
 };
 
 use super::shell::Shell;
@@ -344,7 +344,7 @@ wrap_browser_view_delegate! {
 pub(crate) const CORNER_RADIUS: i32 = 16;
 
 /// Build a 4x4-supersampled anti-aliased RGBA quarter-circle mask image
-/// at 1x (`14x14`) and 2x (`28x28`) in the given ARGB frame colour.
+/// at 1x (`16x16`) and 2x (`32x32`) in the given ARGB frame colour.
 /// Corner indices: 0 = tl, 1 = tr, 2 = bl, 3 = br.
 pub(crate) fn build_corner_image(corner: usize, argb: u32) -> Option<Image> {
     let r = ((argb >> 16) & 0xff) as f32;
@@ -419,6 +419,7 @@ pub(crate) fn create_corner_button(corner: usize, argb: u32) -> Option<LabelButt
     v.set_enabled(0);
     v.set_focusable(0);
     btn.set_ink_drop_enabled(0);
+    btn.set_horizontal_alignment(HorizontalAlignment::CENTER);
     if let Some(mut img) = build_corner_image(corner, argb) {
         btn.set_image(ButtonState::NORMAL, Some(&mut img));
         btn.set_image(ButtonState::DISABLED, Some(&mut img));
@@ -438,13 +439,14 @@ pub(crate) fn update_corner_images(shell: &Shell) {
     }
 }
 
-/// Round the page content corners with native 14px RGBA anti-aliased
+/// Round the page content corners with native 16px RGBA anti-aliased
 /// mask overlays in the frame colour (Zen style). Content rect mirrors
 /// the insets in apply_layout: attached to sidebar/topbar, 8px frame on
 /// free sides.
 /// `LabelButton` has a ~6px horizontal internal border, so we widen the
 /// transparent overlay by `HPAD` on each side (shifted left by `HPAD`)
-/// so the 14x14 image renders completely unclipped at the exact corner.
+/// and center-align the button so the 16x16 image renders unclipped at
+/// the exact corner.
 fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
     const HPAD: i32 = 8;
     let win = shell.window.bounds();

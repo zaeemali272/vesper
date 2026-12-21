@@ -8,11 +8,12 @@ use cef::rc::Rc as _;
 use cef::{
     App, BrowserProcessHandler, BrowserSettings, BrowserView, CefString, CommandLine, DockingMode,
     ImplApp, ImplBrowserProcessHandler, ImplCommandLine, ImplOverlayController, ImplPanel,
-    ImplPanelDelegate, ImplViewDelegate, ImplWindow, ImplWindowDelegate, Rect, Settings, ThreadId,
-    View, Window, WindowDelegate, WrapApp, WrapBrowserProcessHandler, WrapWindowDelegate,
-    args::Args, browser_view_create, execute_process, initialize, panel_create, post_task,
-    quit_message_loop, run_message_loop, shutdown, window_create_top_level, wrap_app,
-    wrap_browser_process_handler, wrap_window_delegate,
+    ImplPanelDelegate, ImplViewDelegate, ImplWindow, ImplWindowDelegate, LinuxWindowProperties,
+    Rect, Settings, ShowState, ThreadId, View, Window, WindowDelegate, WrapApp,
+    WrapBrowserProcessHandler, WrapWindowDelegate, args::Args, browser_view_create,
+    execute_process, initialize, panel_create, post_task, quit_message_loop, run_message_loop,
+    shutdown, window_create_top_level, wrap_app, wrap_browser_process_handler,
+    wrap_window_delegate,
 };
 use directories::ProjectDirs;
 
@@ -183,9 +184,10 @@ wrap_window_delegate! {
 
             window.set_title(Some(&CefString::from("Vesper")));
             window.show();
-            window.maximize();
             // Deferred startup: maximize + force-load restored tab once
-            // the UI loop turns (see commands::StartupTask).
+            // Wayland has mapped the window (calling window.maximize()
+            // synchronously before mapping flips CEF's is_maximized=1
+            // while Hyprland keeps the window floating at 1400x860).
             let (tab_id, url) = self
                 .initial
                 .active_tab
@@ -216,6 +218,43 @@ wrap_window_delegate! {
 
         fn initial_bounds(&self, _window: Option<&mut Window>) -> Rect {
             Rect { x: 60, y: 40, width: 1400, height: 860 }
+        }
+
+        fn initial_show_state(&self, _window: Option<&mut Window>) -> ShowState {
+            ShowState::MAXIMIZED
+        }
+
+        fn linux_window_properties(
+            &self,
+            _window: Option<&mut Window>,
+            properties: Option<&mut LinuxWindowProperties>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(props) = properties {
+                // `cef-rs` only preserves `Borrowed` CefStrings when
+                // `WrapParamRef<LinuxWindowProperties>` writes back to C;
+                // `CefString::from(&str)` creates a `Clear` variant that
+                // zeroes out on drop and sends an empty app_id to Wayland.
+                static APP_ID: [u16; 6] = [
+                    b'v' as u16,
+                    b'e' as u16,
+                    b's' as u16,
+                    b'p' as u16,
+                    b'e' as u16,
+                    b'r' as u16,
+                ];
+                let borrowed = || {
+                    CefString::from(cef::sys::_cef_string_utf16_t {
+                        str_: APP_ID.as_ptr().cast_mut(),
+                        length: APP_ID.len(),
+                        dtor: None,
+                    })
+                };
+                props.wayland_app_id = borrowed();
+                props.wm_class_class = borrowed();
+                props.wm_class_name = borrowed();
+                return 1;
+            }
+            0
         }
     }
 }
@@ -316,14 +355,35 @@ wrap_browser_process_handler! {
                         &self.initial.data_dir,
                         workspace_id,
                     );
-                    browser_view_create(
+                    let bv = browser_view_create(
                         Some(&mut client),
                         Some(&CefString::from(url.as_str())),
                         Some(&settings),
                         None,
                         initial_context.as_mut(),
                         Some(&mut delegate),
-                    )
+                    );
+                    if bv.is_some() {
+                        bv
+                    } else {
+                        // In CEF Chrome-runtime with RuntimeStyle::ALLOY, a
+                        // freshly created RequestContext can cause
+                        // browser_view_create to return None inside
+                        // on_context_initialized. Fall back to the global
+                        // context so the restored tab is never blank.
+                        initial_context = None;
+                        let mut fallback_client =
+                            VesperClient::new(tab_id.clone(), workspace_id.clone());
+                        let mut fallback_delegate = ContentDelegate::new();
+                        browser_view_create(
+                            Some(&mut fallback_client),
+                            Some(&CefString::from(url.as_str())),
+                            Some(&settings),
+                            None,
+                            None,
+                            Some(&mut fallback_delegate),
+                        )
+                    }
                 },
             );
 
@@ -491,7 +551,11 @@ pub fn run_cef_browser(
             Some((member(a)?, member(b)?))
         }),
         data_dir: data_dir.clone(),
-        frame_bg: parse_hex_argb(&theme.background),
+        // Match the palette ui/app.js renders for state.theme_mode so
+        // window/content_panel/right+bottom frame strips/corner masks
+        // match sidebar and topbar from the very first frame (instead of
+        // picking up an unrelated zenith/colors.json background).
+        frame_bg: parse_hex_argb(&Theme::palette(&state.theme_mode, &state.accent).background),
         dark_mode: state.theme_mode != "light",
     };
 

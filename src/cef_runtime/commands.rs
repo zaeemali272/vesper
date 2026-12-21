@@ -5,8 +5,8 @@ use cef::rc::Rc as _;
 use cef::{
     CefString, ImplBrowser, ImplBrowserHost, ImplBrowserView, ImplCookieManager, ImplFrame,
     ImplPanel, ImplRequestContext, ImplTask, ImplView, ImplWindow, Rect, Task, ThreadId, View,
-    WrapTask, cookie_manager_get_global_manager, post_task, request_context_get_global_context,
-    wrap_task,
+    WrapTask, cookie_manager_get_global_manager, post_delayed_task, post_task,
+    request_context_get_global_context, wrap_task,
 };
 
 use crate::ipc::UiCommand;
@@ -111,7 +111,7 @@ wrap_task! {
 
 pub(crate) fn post_startup(tab_id: String, url: String) {
     let mut task = StartupTask::new(tab_id, url);
-    let _ = post_task(ThreadId::UI, Some(&mut task));
+    let _ = post_delayed_task(ThreadId::UI, Some(&mut task), 150);
 }
 
 fn load_in_tab(shell: &mut Shell, tab_id: &str, url: &str) {

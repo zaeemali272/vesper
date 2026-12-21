@@ -166,13 +166,29 @@ impl Shell {
         };
         let mut context = self.context_for(workspace_id);
         let mut delegate = ContentDelegate::new();
-        browser_view_create(
+        let bv = browser_view_create(
             Some(&mut client),
             Some(&CefString::from(url)),
             Some(&settings),
             None,
             context.as_mut(),
             Some(&mut delegate),
+        );
+        if bv.is_some() {
+            return bv;
+        }
+        // Fall back to the global context if CEF refuses the custom
+        // workspace RequestContext under RuntimeStyle::ALLOY so a tab
+        // never fails to materialize.
+        let mut fallback_client = VesperClient::new(tab_id.to_string(), workspace_id.to_string());
+        let mut fallback_delegate = ContentDelegate::new();
+        browser_view_create(
+            Some(&mut fallback_client),
+            Some(&CefString::from(url)),
+            Some(&settings),
+            None,
+            None,
+            Some(&mut fallback_delegate),
         )
     }
 
