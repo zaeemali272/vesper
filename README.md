@@ -1,7 +1,7 @@
 # Vesper
 
 A fast, privacy-first desktop browser: **Zen Browser's layout** (compact
-auto-hiding vertical sidebar, collapsed rail, spaces, split view) on
+auto-hiding vertical sidebar, collapsed rail, split view) on
 **Chromium/CEF** with **Brave's `adblock-rust`** doing network + cosmetic
 filtering. Rust core, HTML/CSS/JS chrome.
 
@@ -9,24 +9,28 @@ filtering. Rust core, HTML/CSS/JS chrome.
 
 - Layouts: vertical, horizontal, hybrid, and Zen-style collapsed rail —
   with auto-hide (sidebar / top bar / all / zen) and hover reveal
-- Spaces (workspaces) with **isolated profiles**: each space gets its own
-  CEF `RequestContext`, so cookies/storage/cache never leak between spaces
+- **Isolated profiles** in the core: each profile gets its own CEF
+  `RequestContext`, so cookies/storage/cache never leak between profiles.
+  (There is deliberately no Personal/Work spaces UI — one section only.)
 - Real multi-tab: one BrowserView per tab, inactive tabs stay attached
   but invisible so history/scroll/form/media state is preserved and
   background tabs keep running (loading, audio, timers) like Chrome;
   restored tabs sleep until first activation; split view side by side
-- Extensions: unpacked extensions load from `<data_dir>/extensions/`
-  (drop a folder containing `manifest.json` there and restart). Chrome
-  Web Store one-click installs are not possible in CEF — it has no Web
-  Store install flow — so unpacked loading is the supported route
+- Extensions: Vesper has its own installer — paste a Chrome Web Store
+  link or extension ID and it downloads/unpacks the CRX into Vesper's
+  own profile (enable/disable/remove in settings). Unpacked extensions
+  in `<data_dir>/extensions/` also load. Note: extension toolbar popups
+  are a CEF limitation
 - Privacy: EasyList + EasyPrivacy + uBlock filters via `adblock-rust`
   (network blocking + cosmetic element hiding), HTTPS upgrade (localhost
   and LAN exempt), tracking-parameter stripping on navigations, zero
   telemetry, no sponsored anything
 - Session restore, persisted history, bookmarks, pinned sites, downloads,
   find-in-page, per-tab zoom, PiP, fullscreen
-- Shortcuts: Ctrl+T/W/Tab/Shift+Tab/Shift+T/1-9, Ctrl+L, Ctrl+F, Ctrl+B
-  (collapsed), Ctrl+\ (split), Alt+Left/Right, F11
+- Shortcuts: Ctrl+T/W/Tab/Shift+Tab/Shift+T/1-9, Ctrl+L / Alt+D
+  (address bar), Ctrl+F, Ctrl+B (collapsed), Ctrl+\ (split),
+  Ctrl+Shift+A (tab search), Ctrl+Shift+N (private tab), Alt+P (PiP),
+  Alt+Left/Right, F11
 - The chrome talks to the core over a loopback-only IPC server guarded by a
   per-session token, Host and Origin checks
 
@@ -38,7 +42,8 @@ filtering. Rust core, HTML/CSS/JS chrome.
 ## Development
 
 ```bash
-# Unit + IPC tests, lint
+# Format, unit + IPC tests, lint (same checks as CI)
+cargo fmt --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo clippy --features cef --all-targets -- -D warnings
@@ -52,13 +57,34 @@ cargo run -- --serve --port 7878
 cargo run -- --update-filters
 
 # Build & run the native Chromium/CEF window
+cargo build --release --features cef
 cargo run --features cef -- --cef --url https://duckduckgo.com
 ```
 
-On NixOS, use a dev shell with the CEF runtime libraries available
-(`nss`, `alsa-lib`, `libGL`, `mesa`, `libxkbcommon`, X11/Wayland libs) and
-run the binary from the directory containing the CEF `.pak`/`.so` files
-the `cef` crate downloads into `target/`.
+### NixOS
+
+```fish
+nix develop   # flake.nix devShell: Rust + CEF runtime libraries
+cargo build --release --features cef
+```
+
+The checked-in `.cargo/config.toml` already passes
+`-Wl,--allow-shlib-undefined`, which libcef needs on Nix (some symbols
+resolve at runtime), so a plain build picks it up — don't remove it.
+
+### Generic Linux
+
+Install a stable Rust toolchain plus the CEF build dependencies listed
+in `.github/workflows/release.yml` (on Debian/Ubuntu: `cmake`,
+`ninja-build`, `pkg-config`, and the `lib*-dev` packages named there),
+then run the same `cargo build --release --features cef`. Run the
+binary from the directory containing the CEF `.pak`/`.so` files the
+`cef` crate downloads into `target/`.
+
+The CEF sandbox is **on by default**; see the escape hatches below.
+
+Contributing? Start with [CONTRIBUTING.md](CONTRIBUTING.md) — it covers
+setup, the checks to run, and the standing UI rules.
 
 ### Environment escape hatches
 
@@ -72,10 +98,14 @@ the `cef` crate downloads into `target/`.
 
 - `src/main.rs` — entry point, CLI modes (`--cef`, `--serve`, `--update-filters`)
 - `src/ipc.rs` — loopback IPC server, token auth, state/version sync, live events
-- `src/workspace.rs` — spaces/tabs/history/session model (atomic save + backup)
+- `src/workspace.rs` — profiles/tabs/history/session model (atomic save + backup)
 - `src/privacy.rs` — `adblock-rust` engine (disk-cached), HTTPS upgrade, param stripping
 - `src/filters.rs` — filter-list download/cache
 - `src/theme.rs` — chrome palette (+ optional Zenith sync)
 - `src/cef_runtime.rs` + `src/cef_runtime/` — CEF shell: multi-tab views,
-  per-space profiles, layout engine, handlers, commands
+  per-profile contexts, layout engine, handlers, commands
 - `ui/` — browser chrome (index.html, styles.css, app.js)
+
+## License
+
+MIT — see [LICENSE](LICENSE).

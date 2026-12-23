@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Contributing guide
+    url: https://github.com/zaeemali272/vesper/blob/main/CONTRIBUTING.md
+    about: Setup, checks, and the standing UI rules — read before filing UI requests.
+  - name: Security reports
+    url: https://github.com/zaeemali272/vesper/blob/main/SECURITY.md
+    about: Report vulnerabilities privately, never as a public issue.

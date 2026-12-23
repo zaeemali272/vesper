@@ -1,0 +1,41 @@
+name: Feature request
+description: Suggest an improvement for Vesper
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Vesper aims for Zen Browser's layout with Brave-level
+        speed/privacy. Before filing, skim the standing UI rules in
+        CONTRIBUTING.md — some things (e.g. a Personal/Work spaces UI,
+        duplicate buttons, telemetry) are settled "no"s.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: The workflow or annoyance behind the request, not just the feature.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like Vesper to do?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: How do Zen/Brave/Chrome handle this? What workarounds have you tried?
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Layout / chrome UI (ui/)
+        - Tabs / profiles
+        - Privacy / adblock
+        - Extensions
+        - Performance
+        - Other
