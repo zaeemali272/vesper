@@ -198,20 +198,24 @@ impl PrivacyEngine {
     /// addresses, `.local` mDNS names and bare intranet hostnames.
     pub fn is_local_host(host: &str) -> bool {
         let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-        if host == "localhost" || host.ends_with(".local") || !host.contains('.') {
-            return true;
+        // Parse IP literals first: an IPv6 address has no '.', so the bare
+        // intranet-hostname check below would otherwise mark public IPv6 as local.
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            let ip = match ip {
+                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                    Some(v4) => IpAddr::V4(v4),
+                    None => IpAddr::V6(v6),
+                },
+                other => other,
+            };
+            return ip.is_loopback()
+                || ip.is_unspecified()
+                || match ip {
+                    IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+                    IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+                };
         }
-        match host.parse::<IpAddr>() {
-            Ok(ip) => {
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || match ip {
-                        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
-                        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
-                    }
-            }
-            Err(_) => false,
-        }
+        host == "localhost" || host.ends_with(".local") || !host.contains('.')
     }
 
     /// Upgrade HTTP -> HTTPS (except local hosts) and strip known tracking
@@ -309,6 +313,90 @@ mod tests {
             engine.sanitize_url("http://example.com/"),
             "https://example.com/"
         );
+    }
+
+    #[test]
+    fn is_local_host_classifies_loopback_lan_mdns_and_intranet_names() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "0.0.0.0",
+            "192.168.1.10",
+            "10.0.0.5",
+            "172.16.0.1",
+            "169.254.1.2",
+            "::1",
+            "[::1]",
+            "fd00::1",
+            "nas.local",
+            "NAS.LOCAL",
+            "router",
+            "intranet",
+        ] {
+            assert!(PrivacyEngine::is_local_host(host), "{host} must be local");
+        }
+        for host in [
+            "example.com",
+            "example.local.evil.test",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(
+                !PrivacyEngine::is_local_host(host),
+                "{host} must not be local"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_with_upgrades_public_http_and_respects_toggles() {
+        assert_eq!(
+            sanitize_with("http://example.com", true, true),
+            "https://example.com/"
+        );
+        assert_eq!(
+            sanitize_with("http://example.com/path?a=1", true, true),
+            "https://example.com/path?a=1"
+        );
+        assert_eq!(
+            sanitize_with("http://example.com/?utm_source=x", false, true),
+            "http://example.com/"
+        );
+        assert_eq!(
+            sanitize_with("http://example.com/?utm_source=x", true, false),
+            "https://example.com/?utm_source=x"
+        );
+        assert_eq!(sanitize_with("not a url", true, true), "not a url");
+    }
+
+    #[test]
+    fn sanitize_with_strips_only_known_tracking_params() {
+        for param in TRACKING_PARAMS {
+            let raw = format!("https://example.com/article?id=42&{param}=value&lang=en");
+            assert_eq!(
+                sanitize_with(&raw, true, true),
+                "https://example.com/article?id=42&lang=en",
+                "{param} must be stripped"
+            );
+        }
+        // Removing the only query parameter leaves no trailing '?'.
+        assert_eq!(
+            sanitize_with("https://example.com/article?fbclid=abc", true, true),
+            "https://example.com/article"
+        );
+        // Ordinary and signed-URL parameters on subresources are left alone.
+        for raw in [
+            "https://cdn.example.com/img.png?X-Amz-Signature=deadbeef&X-Amz-Expires=300",
+            "https://cdn.example.com/app.js?sig=abc123&v=2",
+            "https://example.com/search?q=rust&page=2",
+        ] {
+            assert_eq!(
+                sanitize_with(raw, true, true),
+                raw,
+                "{raw} must stay intact"
+            );
+        }
     }
 
     #[test]
