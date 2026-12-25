@@ -45,6 +45,15 @@ pub(crate) struct Shell {
     pub popup_view: BrowserView,
     pub popup_overlay: Option<OverlayController>,
     pub popup_kind: String,
+    /// Page colour sampled from the screen under the overlay's corner
+    /// just before it opens (`#rrggbb`). The popup page paints its
+    /// background this colour so its rounded corners blend with the
+    /// page beneath — windowed CEF surfaces are opaque, so a
+    /// transparent page background shows Blink's dark canvas instead
+    /// of the page. `None` = sampling failed; keep transparent.
+    pub popup_bg: Option<String>,
+    /// Same, for the drawer overlay (sampled at its top-left corner).
+    pub drawer_bg: Option<String>,
     pub popup_h: i32,
     /// Cursor position the tab context menu is anchored at (the
     /// topbar tab menu has no in-view element to position from).
@@ -92,6 +101,12 @@ pub(crate) struct Shell {
     pub hover_sidebar: bool,
     pub hover_topbar: bool,
     pub drawer_open: bool,
+    /// Whether the drawer overlay is currently shown. Guards the
+    /// page-colour sampling in `set_drawer_visible` to the closed→open
+    /// transition: re-positioning an already-open drawer (e.g. when
+    /// the drawer page posts its measured height) must not re-sample,
+    /// or it would read the drawer itself and paint the corners dark.
+    pub drawer_visible: bool,
     /// Transient reveal of an auto-hidden bar (Ctrl+L / find). Cleared on
     /// hover-out or navigation; never writes back to `auto_hide`.
     pub reveal: bool,

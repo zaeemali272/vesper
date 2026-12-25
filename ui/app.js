@@ -34,12 +34,23 @@ if (role === "corner") {
 }
 document.body.dataset.role = role;
 
-// Overlay roles float over the page: the page canvas itself must be
-// transparent, or the view's dark background shows through as square
-// corners and empty slabs below the rounded box (the browser menu's
-// square bottom-right corner and the suggestions slab were this).
+// Overlay roles float over the page. Windowed CEF surfaces are opaque:
+// where the page background is transparent, Blink paints a default
+// dark canvas (#121212) instead of letting the page show through, so
+// CSS border-radius alone can never round the view's corners. The core
+// therefore samples the real page colour under the overlay's corner
+// and passes it as ?bg=rrggbb; paint the page that colour and the
+// rounded corners blend with the page. Without a bg param (sampling
+// unavailable, e.g. Wayland) keep transparent — the old behaviour.
 if (role === "popup" || role === "drawer") {
-  document.documentElement.style.background = "transparent";
+  const bgParam = new URLSearchParams(location.search).get("bg");
+  const overlayBg = /^[0-9a-f]{6}$/i.test(bgParam || "") ? `#${bgParam}` : null;
+  if (overlayBg) {
+    document.documentElement.style.background = overlayBg;
+    document.body.style.background = overlayBg;
+  } else {
+    document.documentElement.style.background = "transparent";
+  }
 }
 
 /* Session token injected by the core into index.html. The core replaces
@@ -98,11 +109,13 @@ const state = {
   drawerOpen: false,
   drawerPanel: "settings",
   bannerKind: null, // "permission" | "extension" | null — what the banner shows
-  // Topbar strip (banner/zoom chip) open state, to post suggest-expand
-  // only on transitions. Download shelf "Downloaded" display timer
-  // (0 = no completed download being shown) and last posted overlay
-  // sizes, so the popup role only re-posts when its content changes.
+  // Topbar strip (banner/zoom chip) height, to post suggest-expand
+  // only when the measured height changes. Download shelf "Downloaded"
+  // display timer (0 = no completed download being shown) and last
+  // posted overlay sizes, so the popup role only re-posts when its
+  // content changes.
   stripOpen: false,
+  stripH: 0, // last posted /api/suggest-expand height (px)
   shelfDoneAt: 0,
   shelfDoneFor: "", // path (or file name) the shelf timer belongs to
   shelfW: 0,
@@ -479,15 +492,13 @@ async function syncStats() {
         banner.classList.add("hidden");
       }
     }
-    // One strip expand for banner or chip (the topbar view grows by
-    // 108px and the banner/chip sit in the strip, never over the page).
-    if (role === "topbar") {
-      const wantStrip = bannerVisible || chipVisible;
-      if (wantStrip !== state.stripOpen) {
-        state.stripOpen = wantStrip;
-        post("/api/suggest-expand", { height: wantStrip ? 108 : 0 });
-      }
-    }
+    // The strip grows to fit the banner/chip exactly, measured from
+    // the live DOM — never a hardcoded height. The old constant (108px)
+    // left ~50px of dead space below the pill while open, and the page
+    // stayed pushed down until the next poll after dismiss. Measure the
+    // visible strip content's bottom edge (the pill/chip sit at top:
+    // 54px inside the 46px topbar view) and post the exact extra height.
+    if (role === "topbar") updateStripHeight();
     const shelf = el("download-shelf");
     if (shelf) {
       const active = state.downloads.find((d) => !d.complete);
@@ -2165,21 +2176,48 @@ function bannerEndpoint() {
     ? "/api/extension-install"
     : "/api/permission";
 }
+/* Measure the topbar strip (permission banner / zoom chip) from the
+   live DOM and post the exact extra height. Called from renderAll on
+   every poll and immediately from the banner dismiss handlers, so the
+   page is never left pushed down after the pill goes away. */
+function updateStripHeight() {
+  if (role !== "topbar") return;
+  const banner = el("permission-banner");
+  const chip = el("zoom-chip");
+  let stripH = 0;
+  if (banner && !banner.classList.contains("hidden")) {
+    const r = banner.getBoundingClientRect();
+    stripH = Math.max(stripH, Math.ceil(r.bottom) + 8 - 46);
+  }
+  if (chip && !chip.classList.contains("hidden")) {
+    const r = chip.getBoundingClientRect();
+    stripH = Math.max(stripH, Math.ceil(r.bottom) + 8 - 46);
+  }
+  stripH = Math.max(0, stripH);
+  if (stripH !== state.stripH) {
+    state.stripH = stripH;
+    state.stripOpen = stripH > 0;
+    post("/api/suggest-expand", { height: stripH });
+  }
+}
 function dismissPermission() {
   // Dismiss is a deny: fail closed, never silently allow.
   el("permission-banner")?.classList.add("hidden");
   post(bannerEndpoint(), { allow: false });
   state.bannerKind = null;
+  updateStripHeight();
 }
 el("permission-allow")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
   post(bannerEndpoint(), { allow: true });
   state.bannerKind = null;
+  updateStripHeight();
 });
 el("permission-block")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
   post(bannerEndpoint(), { allow: false });
   state.bannerKind = null;
+  updateStripHeight();
 });
 el("permission-dismiss")?.addEventListener("click", dismissPermission);
 el("zoom-chip")?.addEventListener("click", () => post("/api/zoom", { level: 0 }));

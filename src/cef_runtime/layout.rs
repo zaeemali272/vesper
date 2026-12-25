@@ -195,9 +195,9 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
 /// Position the floating drawer overlay bottom-anchored (popping up
 /// from the footer), clear of the sidebar/rail, overlapping page
 /// content, clamped to the window.
-pub(crate) fn position_drawer(shell: &Shell) {
+pub(crate) fn position_drawer(shell: &Shell) -> Option<cef::Rect> {
     let Some(overlay) = &shell.drawer_overlay else {
-        return;
+        return None;
     };
     let (_top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
@@ -212,18 +212,49 @@ pub(crate) fn position_drawer(shell: &Shell) {
     // leave a tall empty drawer behind.
     let height = drawer_overlay_height(shell.drawer_h, win.height);
     let y = (win.height - height).max(0);
-    overlay.set_bounds(Some(&Rect {
+    let rect = Rect {
         x,
         y,
         width,
         height,
-    }));
+    };
+    overlay.set_bounds(Some(&rect));
+    Some(rect)
+}
+
+/// Sample the page colour under an overlay's top-left corner, a few
+/// pixels inside the rounded-corner cutout, so the overlay page can
+/// paint its background that colour and its corners blend with the
+/// page. Must run while the overlay is still hidden (the pixel is the
+/// page, not the overlay). Returns the `#rrggbb` string, or `None`
+/// when sampling is unavailable.
+fn sample_overlay_bg(rect: &cef::Rect) -> Option<String> {
+    // A few px inside the overlay's top-left corner, on the page
+    // rather than in the 8px content inset gap next to the sidebar
+    // (which is dark frame, not the page). Sampled while the overlay
+    // is still hidden, so the pixel is the page.
+    let x = rect.x + 12;
+    let y = rect.y + 12;
+    let rgb = super::screen::sample_screen_pixel(x, y)?;
+    Some(super::screen::rgb_to_hex(rgb))
+}
+
+/// Append the sampled background colour to an overlay page URL, so
+/// the page can paint its background that colour on load (before
+/// first paint, no flash of the dark canvas).
+fn bg_param(bg: &Option<String>) -> String {
+    match bg {
+        Some(hex) => format!("&bg={}", hex.trim_start_matches('#')),
+        None => String::new(),
+    }
 }
 
 /// Floating popup (menu / suggestions) over the page, below the top bar.
-pub(crate) fn position_popup(shell: &Shell) {
+/// Returns the bounds the overlay was given, so callers can sample the
+/// page colour underneath before showing it.
+pub(crate) fn position_popup(shell: &Shell) -> Option<cef::Rect> {
     let Some(overlay) = &shell.popup_overlay else {
-        return;
+        return None;
     };
     let (top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
@@ -283,7 +314,7 @@ pub(crate) fn position_popup(shell: &Shell) {
         };
         (x, width, h)
     };
-    overlay.set_bounds(Some(&Rect {
+    let rect = Rect {
         x,
         y: if shell.popup_kind == "tabsearch" {
             top_h + 24
@@ -299,7 +330,9 @@ pub(crate) fn position_popup(shell: &Shell) {
         },
         width,
         height: height.min((win.height - top_h).max(0)),
-    }));
+    };
+    overlay.set_bounds(Some(&rect));
+    Some(rect)
 }
 
 /// Drawer height from the content measurement the drawer view
@@ -328,14 +361,18 @@ pub(crate) fn set_tabmenu_visible(
         shell.popup_kind = "tabmenu".to_string();
         shell.popup_x = x;
         shell.popup_y = y;
-        position_popup(shell);
+        let rect = position_popup(shell);
+        // Sample the page colour under the menu's corner while it is
+        // still hidden, so the corners blend with the page.
+        shell.popup_bg = rect.and_then(|r| sample_overlay_bg(&r));
         if let Some(overlay) = &shell.popup_overlay {
             overlay.set_visible(1);
         }
         if let Some(frame) = shell.popup_view.browser().and_then(|b| b.main_frame()) {
+            let bg = bg_param(&shell.popup_bg);
             frame.load_url(Some(&CefString::from(
                 format!(
-                    "http://127.0.0.1:{}/?role=popup&panel=tabmenu&tab={}&pinned={}",
+                    "http://127.0.0.1:{}/?role=popup&panel=tabmenu&tab={}&pinned={}{bg}",
                     super::CHROME_PORT,
                     tab_id,
                     if pinned { 1 } else { 0 }
@@ -357,7 +394,14 @@ pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
         // in the address bar and looped the self-measure post.
         let already_open = shell.popup_kind == kind;
         shell.popup_kind = kind.to_string();
-        position_popup(shell);
+        let rect = position_popup(shell);
+        // Fresh open only: sample the page colour under the overlay's
+        // corner while it is still hidden, so the page can paint its
+        // background that colour and its rounded corners blend with
+        // the page instead of showing Blink's dark canvas.
+        if !already_open {
+            shell.popup_bg = rect.and_then(|r| sample_overlay_bg(&r));
+        }
         if let Some(overlay) = &shell.popup_overlay {
             overlay.set_visible(1);
         }
@@ -369,9 +413,10 @@ pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
         if !already_open
             && let Some(frame) = shell.popup_view.browser().and_then(|b| b.main_frame())
         {
+            let bg = bg_param(&shell.popup_bg);
             frame.load_url(Some(&CefString::from(
                 format!(
-                    "http://127.0.0.1:{}/?role=popup&panel={kind}",
+                    "http://127.0.0.1:{}/?role=popup&panel={kind}{bg}",
                     super::CHROME_PORT
                 )
                 .as_str(),
@@ -417,13 +462,22 @@ fn position_hover_strips(shell: &Shell, top_h: i32, side_w: i32) {
 /// closing returns focus to the active tab.
 pub(crate) fn set_drawer_visible(shell: &mut Shell, open: bool) {
     if open {
-        position_drawer(shell);
+        let rect = position_drawer(shell);
+        // Fresh open only: sample the page colour under the drawer's
+        // corner while it is still hidden. Re-positioning an
+        // already-open drawer must not re-sample — it would read the
+        // drawer itself and paint the corners dark.
+        if !shell.drawer_visible {
+            shell.drawer_bg = rect.and_then(|r| sample_overlay_bg(&r));
+        }
+        shell.drawer_visible = true;
         if let Some(overlay) = &shell.drawer_overlay {
             overlay.set_visible(1);
         }
         let view: View = (&shell.drawer_view).into();
         view.request_focus();
     } else {
+        shell.drawer_visible = false;
         if let Some(overlay) = &shell.drawer_overlay {
             overlay.set_visible(0);
         }

@@ -344,9 +344,13 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                     "settings"
                 };
                 if let Some(frame) = shell.drawer_view.browser().and_then(|b| b.main_frame()) {
+                    let bg = match &shell.drawer_bg {
+                        Some(hex) => format!("&bg={}", hex.trim_start_matches('#')),
+                        None => String::new(),
+                    };
                     frame.load_url(Some(&CefString::from(
                         format!(
-                            "http://127.0.0.1:{}/?role=drawer&panel={panel}",
+                            "http://127.0.0.1:{}/?role=drawer&panel={panel}{bg}",
                             super::CHROME_PORT
                         )
                         .as_str(),
