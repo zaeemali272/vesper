@@ -204,8 +204,10 @@ pub(crate) fn position_drawer(shell: &Shell) {
     // Bottom-anchored, popping up from the footer buttons, and always
     // clear of the sidebar/rail (never floating on top of it).
     let x = side_w;
-    let width = DRAWER_OVERLAY_W.min((win.width - x).max(200));
-    let height = DRAWER_OVERLAY_H.min(win.height.max(200));
+    // Clamp to the window itself: the old forced 200px minimums made the
+    // overlay overflow on tiny windows.
+    let width = DRAWER_OVERLAY_W.min((win.width - x).max(0));
+    let height = DRAWER_OVERLAY_H.min(win.height).max(0);
     let y = (win.height - height).max(0);
     overlay.set_bounds(Some(&Rect {
         x,
@@ -223,10 +225,13 @@ pub(crate) fn position_popup(shell: &Shell) {
     let (top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
     let (x, width, height) = if shell.popup_kind == "tabsearch" {
-        let width = 560.min(win.width - 32).max(300);
-        ((win.width - width) / 2, width, 440)
+        let width = 560.min((win.width - 32).max(200));
+        ((win.width - width).max(0) / 2, width, 440)
     } else if shell.popup_kind == "menu" {
-        ((win.width - 238).max(0), 238, 452)
+        // Honour the height the chrome asked for (default 580, enough
+        // for the full 18-item menu); the old fixed 452px scrolled it.
+        let h = if shell.popup_h > 0 { shell.popup_h } else { 580 };
+        ((win.width - 238).max(0), 238, h)
     } else {
         let x = side_w + 108;
         let h = if shell.popup_h > 0 {
@@ -244,7 +249,7 @@ pub(crate) fn position_popup(shell: &Shell) {
             top_h
         },
         width,
-        height: height.min((win.height - top_h).max(80)),
+        height: height.min((win.height - top_h).max(0)),
     }));
 }
 

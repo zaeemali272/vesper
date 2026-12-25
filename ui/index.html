@@ -160,7 +160,7 @@
           <button id="drawer-tab-bookmarks" class="drawer-tab" role="tab">Saved</button>
           <button id="drawer-tab-history" class="drawer-tab" role="tab">History</button>
           <button id="drawer-tab-downloads" class="drawer-tab" role="tab">Files</button>
-          <button id="drawer-tab-extensions" class="drawer-tab" role="tab">Ext</button>
+          <button id="drawer-tab-extensions" class="drawer-tab" role="tab">Extensions</button>
           <button id="drawer-close" class="icon-btn small" title="Close panel (Esc)" aria-label="Close panel">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
@@ -413,6 +413,7 @@
                   <tr><td>Next / previous tab</td><td><kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd></td></tr>
                   <tr><td>Go to tab 1–9</td><td><kbd>Ctrl</kbd>+<kbd>1</kbd>…<kbd>9</kbd></td></tr>
                   <tr><td>Address bar</td><td><kbd>Ctrl</kbd>+<kbd>L</kbd></td></tr>
+                  <tr><td>Address bar (cursor only)</td><td><kbd>Alt</kbd>+<kbd>D</kbd></td></tr>
                   <tr><td>Find in page</td><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td></tr>
                   <tr><td>Reload</td><td><kbd>Ctrl</kbd>+<kbd>R</kbd></td></tr>
                   <tr><td>Back / forward</td><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>Alt</kbd>+<kbd>→</kbd></td></tr>
@@ -466,6 +467,9 @@
         <span id="permission-text"></span>
         <button id="permission-allow" type="button" class="chip-btn">Allow</button>
         <button id="permission-block" type="button" class="chip-btn danger-chip">Block</button>
+        <button id="permission-dismiss" type="button" class="icon-btn small" title="Dismiss (deny)" aria-label="Dismiss permission request">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
       </div>
       <button id="download-shelf" type="button" class="download-shelf hidden" title="Open downloads"></button>
       <button id="zoom-chip" type="button" class="zoom-chip hidden" title="Reset zoom (Ctrl+0)"></button>

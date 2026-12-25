@@ -56,6 +56,15 @@ const ICONS = {
 };
 
 const el = (id) => document.getElementById(id);
+/* Bind a listener only when the element exists. Hover/corner overlay
+   roles load this file with an empty body, so most chrome elements are
+   absent there — an unguarded addEventListener would throw and kill the
+   rest of the script (including theme sync). */
+const on = (id, event, fn, options) => {
+  const node = el(id);
+  if (node) node.addEventListener(event, fn, options);
+  return node;
+};
 const sidebarEl = el("sidebar");
 const topbarEl = el("topbar");
 const sidebarUrlInput = el("sidebar-url-input");
@@ -66,6 +75,7 @@ const statusMsgEl = el("settings-status");
 const state = {
   version: null,
   layout: "vertical",
+  layoutBeforeCollapsed: "vertical",
   autoHide: "none",
   workspaces: [],
   activeWorkspaceId: "",
@@ -119,16 +129,18 @@ async function post(path, body) {
   try {
     await api(path, { method: "POST", body: body ?? {} });
     setCoreOnline(true);
+    return true;
   } catch {
     setCoreOnline(false);
+    return false;
   }
 }
 
 function setCoreOnline(online) {
   if (state.coreOnline === online) return;
   state.coreOnline = online;
-  el("core-status").classList.toggle("hidden", online);
-  el("topbar-core-status").classList.toggle("hidden", online);
+  el("core-status")?.classList.toggle("hidden", online);
+  el("topbar-core-status")?.classList.toggle("hidden", online);
   if (online) document.body.classList.remove("loading");
 }
 
@@ -170,7 +182,8 @@ function isPrivateOrLocalHost(host) {
   if (parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
     const [a, b] = parts;
     return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) || (a === 169 && b === 254);
+      (a === 192 && b === 168) || (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127); // CGNAT 100.64.0.0/10
   }
   return false;
 }
@@ -362,16 +375,21 @@ async function syncStats() {
     if (zoomChip) {
       const pct = data.zoom_percent || 100;
       zoomChip.textContent = `${pct}%`;
-      zoomChip.classList.toggle("hidden", pct === 100 || role === "drawer");
+      zoomChip.classList.toggle("hidden", pct === 100 || role === "drawer" || role === "topbar");
     }
+    const zoomReset = el("zoom-reset");
+    if (zoomReset) zoomReset.textContent = `${data.zoom_percent || 100}%`;
+    document.querySelectorAll('[data-zoom="0"]').forEach((btn) => {
+      btn.textContent = `${data.zoom_percent || 100}%`;
+    });
     const banner = el("permission-banner");
     if (banner) {
       const pending = data.pending_permission;
-      if (pending && role !== "drawer") {
+      if (Array.isArray(pending) && pending.length >= 2 && role !== "drawer") {
         el("permission-text").textContent =
           `${pending[0]} wants to use your ${pending[1]}`;
         banner.classList.remove("hidden");
-        if (role === "topbar") post("/api/suggest-expand", { height: 64 });
+        if (role === "topbar") post("/api/suggest-expand", { height: 108 });
       } else {
         if (!banner.classList.contains("hidden") && role === "topbar") {
           post("/api/suggest-expand", { height: 0 });
@@ -383,10 +401,10 @@ async function syncStats() {
     if (shelf) {
       const active = state.downloads.find((d) => !d.complete);
       const recent = state.downloads[0];
-      if (active && role !== "drawer") {
+      if (active && role !== "drawer" && role !== "topbar") {
         shelf.textContent = `Downloading ${active.file_name} · ${Math.max(0, Math.min(100, active.percent || 0))}%`;
         shelf.classList.remove("hidden");
-      } else if (recent?.complete && shelf.dataset.doneFor !== recent.path && role !== "drawer") {
+      } else if (recent?.complete && shelf.dataset.doneFor !== recent.path && role !== "drawer" && role !== "topbar") {
         shelf.textContent = `Downloaded ${recent.file_name}`;
         shelf.dataset.doneFor = recent.path;
         shelf.classList.remove("hidden");
@@ -404,6 +422,7 @@ async function syncStats() {
 
 function syncToggle(id, value) {
   const input = el(id);
+  if (!input) return;
   if (document.activeElement === input) return; // never fight the user
   if (input.checked !== !!value) input.checked = !!value;
 }
@@ -505,7 +524,16 @@ async function navigate(rawUrl) {
     renderTabs();
     renderLoadingState();
   }
-  await post("/api/navigate", { url: normalizeUrl(rawUrl) });
+  const ok = await post("/api/navigate", { url: normalizeUrl(rawUrl) });
+  if (!ok && tab) {
+    // Core unreachable: drop the optimistic spinner instead of leaving
+    // the tab stuck in a loading state forever.
+    state.optimisticLoading.delete(tab.id);
+    signatures.delete("tabs");
+    signatures.delete("tabs-top");
+    renderTabs();
+    renderLoadingState();
+  }
   syncState();
   syncStats();
 }
@@ -597,6 +625,7 @@ async function createTabOptimistic(url, title) {
 
 async function setLayout(mode) {
   if (!LAYOUT_MODES.includes(mode)) return;
+  if (mode !== "collapsed") state.layoutBeforeCollapsed = mode;
   state.layout = mode;
   document.body.dataset.layout = mode;
   renderLayoutChips();
@@ -609,14 +638,20 @@ function newTab() {
     .then(() => focusUrlInput());
 }
 
-function focusUrlInput() {
+function focusUrlInput(selectAll = true) {
   const input = role === "topbar" || state.layout === "hybrid" || state.layout === "collapsed"
     ? (role === "topbar" ? topbarUrlInput : sidebarUrlInput)
     : sidebarUrlInput;
   const visible = role === "topbar" ? topbarUrlInput : sidebarUrlInput;
   const target = visible.offsetParent !== null || role === "topbar" ? visible : input;
   target.focus();
-  target.select();
+  if (selectAll) {
+    target.select();
+  } else {
+    // Alt+D: cursor at the end, no selection box.
+    const len = target.value.length;
+    target.setSelectionRange(len, len);
+  }
 }
 
 /* ---------------- rendering ---------------- */
@@ -758,6 +793,7 @@ function renderTabs() {
         e.preventDefault();
         closeTab(tab.id);
       });
+      li.addEventListener("contextmenu", (e) => openTabContextMenu(e, tab));
       return li;
     }));
 
@@ -777,10 +813,20 @@ function renderTabs() {
       const closeBtn = document.createElement("span");
       closeBtn.className = "tab-action-btn tab-close";
       closeBtn.title = "Close tab (Ctrl+W)";
+      closeBtn.setAttribute("role", "button");
+      closeBtn.setAttribute("tabindex", "0");
+      closeBtn.setAttribute("aria-label", "Close tab");
       closeBtn.innerHTML = ICONS.close;
       closeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         closeTab(tab.id);
+      });
+      closeBtn.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeTab(tab.id);
+        }
       });
       btn.appendChild(closeBtn);
       btn.addEventListener("click", () => activateTab(tab.id));
@@ -935,6 +981,10 @@ function showDrawerPanel(panel) {
 }
 
 function openDrawer(panel) {
+  // Track the flag in every role: the global Esc handler and
+  // maybePostHoverClose() read it, and the drawer view itself only sets
+  // it when it has focus.
+  state.drawerOpen = true;
   if (role === "drawer") {
     showDrawerPanel(panel);
   } else {
@@ -945,22 +995,24 @@ function openDrawer(panel) {
 }
 
 function closeDrawer() {
-  if (role === "drawer") {
-    state.drawerOpen = false;
-    post("/api/drawer", { open: false });
-  }
+  state.drawerOpen = false;
+  post("/api/drawer", { open: false });
   maybePostHoverClose();
 }
 
 function toggleDrawer(panel) {
-  openDrawer(panel);
+  if (state.drawerOpen) {
+    closeDrawer();
+  } else {
+    openDrawer(panel);
+  }
 }
 
 /* ---------------- find ---------------- */
 function findElements() {
   return role === "topbar"
     ? { form: el("topbar-find-form"), input: el("topbar-find-input"), urlForm: el("topbar-url-form") }
-    : { form: el("sidebar-find-form"), input: el("sidebar-find-input"), urlForm: null };
+    : { form: el("sidebar-find-form"), input: el("sidebar-find-input"), urlForm: el("sidebar-url-form") };
 }
 
 function openFindBar() {
@@ -990,6 +1042,7 @@ function runFind(forward) {
 for (const prefix of ["sidebar", "topbar"]) {
   const form = el(`${prefix}-find-form`);
   const input = el(`${prefix}-find-input`);
+  if (!form || !input) continue;
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     runFind(!e.shiftKey);
@@ -1010,33 +1063,38 @@ for (const prefix of ["sidebar", "topbar"]) {
 }
 
 /* ---------------- wiring ---------------- */
-el("sidebar-url-form").addEventListener("submit", (e) => {
+on("sidebar-url-form", "submit", (e) => {
   e.preventDefault();
   navigate(sidebarUrlInput.value);
   sidebarUrlInput.blur();
 });
-el("topbar-url-form").addEventListener("submit", (e) => {
+on("topbar-url-form", "submit", (e) => {
   e.preventDefault();
   navigate(topbarUrlInput.value);
   topbarUrlInput.blur();
 });
 
 const navAction = (action) => post("/api/nav-action", { action });
-el("nav-back").addEventListener("click", () => navAction("back"));
-el("nav-forward").addEventListener("click", () => navAction("forward"));
-el("nav-reload").addEventListener("click", () => navAction(activeTabLoading() ? "stop" : "reload"));
-el("top-back").addEventListener("click", () => navAction("back"));
-el("top-forward").addEventListener("click", () => navAction("forward"));
-el("top-reload").addEventListener("click", () => navAction(activeTabLoading() ? "stop" : "reload"));
+on("nav-back", "click", () => navAction("back"));
+on("nav-forward", "click", () => navAction("forward"));
+on("nav-reload", "click", () => navAction(activeTabLoading() ? "stop" : "reload"));
+on("top-back", "click", () => navAction("back"));
+on("top-forward", "click", () => navAction("forward"));
+on("top-reload", "click", () => navAction(activeTabLoading() ? "stop" : "reload"));
 
 function toggleCollapsed() {
-  setLayout(state.layout === "collapsed" ? "hybrid" : "collapsed");
+  if (state.layout === "collapsed") {
+    setLayout(state.layoutBeforeCollapsed || "hybrid");
+  } else {
+    state.layoutBeforeCollapsed = state.layout;
+    setLayout("collapsed");
+  }
 }
-el("sidebar-collapse-btn").addEventListener("click", toggleCollapsed);
-el("top-sidebar-toggle").addEventListener("click", toggleCollapsed);
+on("sidebar-collapse-btn", "click", toggleCollapsed);
+on("top-sidebar-toggle", "click", toggleCollapsed);
 
-el("new-tab-btn").addEventListener("click", newTab);
-el("topbar-new-tab").addEventListener("click", newTab);
+on("new-tab-btn", "click", newTab);
+on("topbar-new-tab", "click", newTab);
 
 async function pinCurrent() {
   const tab = activeTab();
@@ -1046,7 +1104,7 @@ async function pinCurrent() {
   await post("/api/pinned", { action: "add", url, title });
   syncState();
 }
-el("pin-current-btn").addEventListener("click", pinCurrent);
+on("pin-current-btn", "click", pinCurrent);
 
 async function toggleBookmark() {
   const tab = activeTab();
@@ -1062,18 +1120,18 @@ async function toggleBookmark() {
   }
   syncState();
 }
-el("bookmark-btn").addEventListener("click", toggleBookmark);
-el("topbar-bookmark-btn").addEventListener("click", toggleBookmark);
+on("bookmark-btn", "click", toggleBookmark);
+on("topbar-bookmark-btn", "click", toggleBookmark);
 
-el("open-settings-btn").addEventListener("click", () => toggleDrawer("settings"));
-el("shield-badge").addEventListener("click", () => toggleDrawer("adblock"));
-el("open-bookmarks-btn").addEventListener("click", () => toggleDrawer("bookmarks"));
-el("open-downloads-btn").addEventListener("click", () => toggleDrawer("downloads"));
-el("open-history-btn").addEventListener("click", () => toggleDrawer("history"));
+on("open-settings-btn", "click", () => toggleDrawer("settings"));
+on("shield-badge", "click", () => toggleDrawer("adblock"));
+on("open-bookmarks-btn", "click", () => toggleDrawer("bookmarks"));
+on("open-downloads-btn", "click", () => toggleDrawer("downloads"));
+on("open-history-btn", "click", () => toggleDrawer("history"));
 for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"]) {
-  el(`drawer-tab-${name}`).addEventListener("click", () => showDrawerPanel(name));
+  on(`drawer-tab-${name}`, "click", () => showDrawerPanel(name));
 }
-el("drawer-close").addEventListener("click", closeDrawer);
+on("drawer-close", "click", closeDrawer);
 
 document.querySelectorAll("[data-set-layout]").forEach((btn) => {
   btn.addEventListener("click", () => setLayout(btn.dataset.setLayout));
@@ -1088,9 +1146,9 @@ document.querySelectorAll(".opt-autohide-select").forEach((select) => {
   });
 });
 
-el("zoom-in").addEventListener("click", () => post("/api/zoom", { level: 0.5 }));
-el("zoom-out").addEventListener("click", () => post("/api/zoom", { level: -0.5 }));
-el("zoom-reset").addEventListener("click", () => post("/api/zoom", { level: 0 }));
+on("zoom-in", "click", () => post("/api/zoom", { level: 0.5 }));
+on("zoom-out", "click", () => post("/api/zoom", { level: -0.5 }));
+on("zoom-reset", "click", () => post("/api/zoom", { level: 0 }));
 document.querySelectorAll("[data-zoom]").forEach((btn) => {
   btn.addEventListener("click", () => post("/api/zoom", { level: Number(btn.dataset.zoom) }));
 });
@@ -1108,15 +1166,17 @@ async function savePrivacySettings(sourcePrefix = "") {
     el(`${prefix}opt-strip`).checked = values.strip_params;
   }
   await post("/api/privacy", values);
-  statusMsgEl.textContent = "Settings saved.";
+  if (statusMsgEl) statusMsgEl.textContent = "Settings saved.";
   const adblockStatus = el("adblock-status");
   if (adblockStatus) adblockStatus.textContent = "Settings saved.";
+  const spStatus = el("sp-status");
+  if (spStatus) spStatus.textContent = "Settings saved.";
 }
 for (const id of ["opt-adblock", "opt-https", "opt-strip"]) {
-  el(id).addEventListener("change", () => savePrivacySettings(""));
+  on(id, "change", () => savePrivacySettings(""));
 }
 for (const id of ["sp-opt-adblock", "sp-opt-https", "sp-opt-strip"]) {
-  el(id).addEventListener("change", () => savePrivacySettings("sp-"));
+  on(id, "change", () => savePrivacySettings("sp-"));
 }
 
 async function clearData(statusEl) {
@@ -1125,15 +1185,15 @@ async function clearData(statusEl) {
   syncState();
   syncStats();
 }
-el("sp-btn-clear-data").addEventListener("click", () => clearData(el("sp-status")));
+on("sp-btn-clear-data", "click", () => clearData(el("sp-status")));
 
 async function updateFilters(statusEl) {
   if (statusEl) statusEl.textContent = "Updating filter lists…";
   await post("/api/update-filters", {});
   setTimeout(syncStats, 1500);
 }
-el("btn-update-filters").addEventListener("click", () => updateFilters(el("adblock-status")));
-el("sp-btn-update-filters").addEventListener("click", () => updateFilters(el("sp-status")));
+on("btn-update-filters", "click", () => updateFilters(el("adblock-status")));
+on("sp-btn-update-filters", "click", () => updateFilters(el("sp-status")));
 
 /* ---------------- theme controls ---------------- */
 document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
@@ -1178,12 +1238,20 @@ function isAllowlisted(host) {
   });
 }
 
+let lastAdblockHost = "";
 function renderAdblockPanel() {
   const host = currentSiteHost();
   const power = el("adblock-power");
   const siteEl = el("adblock-site");
   const stateEl = el("adblock-state");
-  el("adblock-blocked-count").textContent = String(state.blocked || 0);
+  const blockedEl = el("adblock-blocked-count");
+  if (blockedEl) blockedEl.textContent = String(state.blocked || 0);
+  if (!power || !siteEl || !stateEl) return;
+  if (host !== lastAdblockHost) {
+    // New site (or no site): the old "reload to apply" note is stale.
+    lastAdblockHost = host;
+    el("adblock-reload-note")?.classList.add("hidden");
+  }
   if (!host) {
     power.disabled = true;
     power.classList.add("off");
@@ -1201,7 +1269,7 @@ function renderAdblockPanel() {
     : "Adblock is on for this site.";
 }
 
-el("adblock-power").addEventListener("click", async () => {
+on("adblock-power", "click", async () => {
   const host = currentSiteHost();
   if (!host) return;
   const wasOff = isAllowlisted(host);
@@ -1215,7 +1283,7 @@ el("adblock-power").addEventListener("click", async () => {
   await post("/api/adblock", { action: "toggle", host });
   syncStats();
 });
-el("adblock-reload-btn").addEventListener("click", async () => {
+on("adblock-reload-btn", "click", async () => {
   el("adblock-reload-note").classList.add("hidden");
   await navAction("reload");
 });
@@ -1257,20 +1325,20 @@ async function clearHistory() {
   await post("/api/clear-history", {});
   syncState();
 }
-el("btn-clear-history").addEventListener("click", () => {
+on("btn-clear-history", "click", () => {
   el("btn-clear-history").classList.add("hidden");
   el("history-clear-confirm").classList.remove("hidden");
 });
-el("btn-clear-history-cancel").addEventListener("click", () => {
+on("btn-clear-history-cancel", "click", () => {
   el("history-clear-confirm").classList.add("hidden");
   el("btn-clear-history").classList.remove("hidden");
 });
-el("btn-clear-history-confirm").addEventListener("click", async () => {
+on("btn-clear-history-confirm", "click", async () => {
   el("history-clear-confirm").classList.add("hidden");
   el("btn-clear-history").classList.remove("hidden");
   await clearHistory();
 });
-el("sp-btn-clear-history").addEventListener("click", async (e) => {
+on("sp-btn-clear-history", "click", async (e) => {
   const btn = e.currentTarget;
   if (btn.dataset.confirming !== "1") {
     btn.dataset.confirming = "1";
@@ -1288,7 +1356,7 @@ el("sp-btn-clear-history").addEventListener("click", async (e) => {
 });
 
 /* ---------------- full settings page ---------------- */
-el("btn-open-full-settings").addEventListener("click", async () => {
+on("btn-open-full-settings", "click", async () => {
   await createTabOptimistic("http://127.0.0.1:7879/?role=settings", "Settings");
   closeDrawer();
 });
@@ -1345,17 +1413,18 @@ function maybePostHoverClose() {
   post("/api/hover-reveal", { panel: hoverPanel(), open: false });
 }
 const hoverTarget = role === "topbar" ? topbarEl : role === "drawer" ? drawerEl : role === "settings" ? el("settings-page") : sidebarEl;
-hoverTarget.addEventListener("mouseenter", () => {
+hoverTarget?.addEventListener("mouseenter", () => {
   state.hovering = true;
   clearTimeout(hoverCloseTimer);
   if (hoverRelevant()) post("/api/hover-reveal", { panel: hoverPanel(), open: true });
 });
-hoverTarget.addEventListener("mouseleave", () => {
+hoverTarget?.addEventListener("mouseleave", () => {
   state.hovering = false;
   clearTimeout(hoverCloseTimer);
   hoverCloseTimer = setTimeout(maybePostHoverClose, 250);
 });
 for (const input of [sidebarUrlInput, topbarUrlInput]) {
+  if (!input) continue;
   input.addEventListener("blur", () => {
     clearTimeout(hoverCloseTimer);
     hoverCloseTimer = setTimeout(maybePostHoverClose, 250);
@@ -1369,8 +1438,14 @@ window.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     if (state.findOpen) { closeFindBar(); return; }
+    if (permissionBannerVisible()) { dismissPermission(); return; }
     if (state.drawerOpen) { closeDrawer(); return; }
     if (urlInputFocused()) document.activeElement.blur();
+    return;
+  }
+  if (e.altKey && key === "d") {
+    e.preventDefault();
+    focusUrlInput(false);
     return;
   }
   if (!mod) return;
@@ -1402,10 +1477,10 @@ window.addEventListener("keydown", (e) => {
     openFindBar();
   } else if (/^[1-9]$/.test(key)) {
     e.preventDefault();
-    const ws = activeWorkspace();
-    if (!ws || ws.tabs.length === 0) return;
-    const index = key === "9" ? ws.tabs.length - 1 : Math.min(Number(key) - 1, ws.tabs.length - 1);
-    activateTab(ws.tabs[index].id);
+    const { tabs } = tabData();
+    if (!tabs.length) return;
+    const index = key === "9" ? tabs.length - 1 : Math.min(Number(key) - 1, tabs.length - 1);
+    activateTab(tabs[index].id);
   }
 });
 
@@ -1683,6 +1758,15 @@ attachSuggestions("sidebar");
 attachSuggestions("topbar");
 
 /* Permission banner, zoom chip, download shelf, new tab page. */
+function permissionBannerVisible() {
+  const banner = el("permission-banner");
+  return !!banner && !banner.classList.contains("hidden");
+}
+function dismissPermission() {
+  // Dismiss is a deny: fail closed, never silently allow.
+  el("permission-banner")?.classList.add("hidden");
+  post("/api/permission", { allow: false });
+}
 el("permission-allow")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
   post("/api/permission", { allow: true });
@@ -1691,6 +1775,7 @@ el("permission-block")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
   post("/api/permission", { allow: false });
 });
+el("permission-dismiss")?.addEventListener("click", dismissPermission);
 el("zoom-chip")?.addEventListener("click", () => post("/api/zoom", { level: 0 }));
 el("download-shelf")?.addEventListener("click", () => openDrawer("downloads"));
 if (role === "newtab") {
@@ -1777,12 +1862,16 @@ if (role === "newtab") {
 /* Three-dot browser menu: everything in one place. */
 const browserMenu = el("browser-menu");
 function closeBrowserMenu() {
-  if (role === "popup") post("/api/popup", { kind: "menu", open: false });
   if (!browserMenu || browserMenu.classList.contains("hidden")) return;
+  if (role === "popup") post("/api/popup", { kind: "menu", open: false });
   browserMenu.classList.add("hidden");
 }
 function toggleBrowserMenu() {
   if (!browserMenu.classList.contains("hidden")) { closeBrowserMenu(); return; }
+  // Clear any inline position left by the tab context menu.
+  browserMenu.style.left = "";
+  browserMenu.style.top = "";
+  browserMenu.style.right = "";
   const items = [
     ["New tab", "Ctrl+T", () => newTab()],
     ["New private tab", "Ctrl+Shift+N", () => post("/api/shortcut", { action: "private-tab" })],
@@ -1831,15 +1920,53 @@ function toggleBrowserMenu() {
 }
 function openBrowserMenu() {
   if (role === "topbar") {
-    post("/api/popup", { kind: "menu", open: true });
+    post("/api/popup", { kind: "menu", open: true, height: 580 });
   } else {
     toggleBrowserMenu();
   }
 }
+/* Tab context menu (sidebar tabs only): Duplicate / Pin / Close / Reopen.
+   Reuses the three-dot menu element and its outside-click/Esc close.
+   Topbar tabs have no context menu yet — the 46px topbar view needs the
+   core popup overlay for a menu there (see audit report). */
+function openTabContextMenu(e, tab) {
+  e.preventDefault();
+  if (role === "topbar" || !browserMenu) return;
+  const items = [
+    ["Duplicate tab", "", () => createTabOptimistic(tab.url, displayTitle(tab))],
+    [tab.pinned ? "Unpin tab" : "Pin tab", "", () => tabAction("pin", { tab_id: tab.id })],
+    ["Close tab", "Ctrl+W", () => closeTab(tab.id)],
+    ["Reopen closed tab", "Ctrl+Shift+T", () => tabAction("reopen")],
+  ];
+  browserMenu.textContent = "";
+  for (const [label, hint, action] of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.setAttribute("role", "menuitem");
+    const text = document.createElement("span");
+    text.textContent = label;
+    btn.appendChild(text);
+    if (hint) {
+      const hintEl = document.createElement("span");
+      hintEl.className = "menu-hint";
+      hintEl.textContent = hint;
+      btn.appendChild(hintEl);
+    }
+    btn.addEventListener("click", () => { closeBrowserMenu(); action(); });
+    browserMenu.appendChild(btn);
+  }
+  // Position at the cursor, clamped inside the viewport.
+  const menuWidth = 230;
+  const menuHeight = items.length * 36 + 10;
+  browserMenu.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8))}px`;
+  browserMenu.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8))}px`;
+  browserMenu.style.right = "auto";
+  browserMenu.classList.remove("hidden");
+}
 el("menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggleBrowserMenu(); });
 el("topbar-menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); openBrowserMenu(); });
 document.addEventListener("click", (e) => {
-  if (!browserMenu.contains(e.target)) closeBrowserMenu();
+  if (browserMenu && !browserMenu.contains(e.target)) closeBrowserMenu();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeBrowserMenu();
@@ -1857,11 +1984,17 @@ if (role === "popup" && queryParams.get("panel") === "tabsearch") {
   box.append(input, list);
   document.body.appendChild(box);
   let activeIdx = 0;
-  const allTabs = () => (state.workspaces[0]?.tabs || []);
+  const allTabs = () => tabData().tabs;
+  let lastTabSig = "";
   const renderList = () => {
     const q = input.value.trim().toLowerCase();
     const tabs = allTabs().filter((t) =>
       !q || (t.title || "").toLowerCase().includes(q) || (t.url || "").toLowerCase().includes(q));
+    // Rebuild only when something actually changed — the old 800ms
+    // unconditional re-render could swallow the click that picks a tab.
+    const sig = `${q}|${activeIdx}|${tabs.map((t) => `${t.id}:${t.title}:${t.url}`).join(",")}`;
+    if (sig === lastTabSig && list.children.length) return tabs;
+    lastTabSig = sig;
     activeIdx = Math.min(activeIdx, Math.max(0, tabs.length - 1));
     list.textContent = "";
     tabs.forEach((tab, i) => {

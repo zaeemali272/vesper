@@ -48,8 +48,8 @@ button { font: inherit; }
 ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-button { display: none; }
-::-webkit-scrollbar-thumb { background: rgba(154, 165, 160, 0.55); border-radius: 999px; border: 1px solid transparent; background-clip: padding-box; }
-::-webkit-scrollbar-thumb:hover { background: rgba(154, 165, 160, 0.55); }
+::-webkit-scrollbar-thumb { background: rgba(154, 165, 160, 0.55); border-radius: 999px; border: 0; }
+::-webkit-scrollbar-thumb:hover { background: rgba(154, 165, 160, 0.75); }
 
 :focus { outline: none; }
 :focus-visible {
@@ -258,6 +258,7 @@ body[data-layout="collapsed"] .essential-tile .tile-label { display: none; }
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-width: thin;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -551,6 +552,7 @@ body[data-role="drawer"] .drawer {
   gap: 8px;
   padding: 10px 11px 11px;
   overflow-y: auto;
+  scrollbar-width: thin;
   min-height: 0;
 }
 
@@ -869,6 +871,7 @@ body[data-role="drawer"] .drawer {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-width: thin;
   background: var(--bg);
 }
 .settings-page-inner {
@@ -1101,6 +1104,7 @@ body[data-role="corner"] { background: transparent !important; }
   border-radius: 14px; padding: 5px; z-index: 60;
   box-shadow: 0 14px 36px rgba(0,0,0,0.38);
   display: flex; flex-direction: column; gap: 1px;
+  max-height: min(420px, 60vh); overflow-y: auto;
 }
 .suggest-box.hidden { display: none; }
 .suggest-item {
@@ -1226,6 +1230,7 @@ input { outline: none; }
   position: fixed; inset: 0; box-sizing: border-box;
   background: var(--surface); border: 1px solid var(--border-strong, var(--border));
   border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  overflow: hidden;
 }
 .tabsearch-box input {
   background: var(--bg); color: var(--text); border: 1px solid var(--border);
