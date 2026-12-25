@@ -79,7 +79,14 @@ body[data-role="settings"] .topbar,
 body[data-role="settings"] .drawer { display: none !important; }
 body[data-role="settings"] .settings-page { display: block; }
 body[data-role="drawer"] { background: transparent; }
-body[data-role="drawer"] .app { padding: 0; background: transparent; }
+/* 12px of padding is the drawer's shadow room: the panel sits that
+   far inside its (opaque) view so its drop shadow can paint over the
+   sampled page colour (see the popup rules below). */
+body[data-role="drawer"] .app { padding: 12px; background: transparent; }
+body[data-role="drawer"] .drawer {
+  box-shadow: 0 18px 48px rgba(0,0,0,0.45), 0 2px 10px rgba(0,0,0,0.30);
+  border-color: color-mix(in srgb, var(--text) 16%, transparent);
+}
 
 /* ---------- shared controls ---------- */
 .icon-btn {
@@ -1223,19 +1230,40 @@ body[data-role="popup"] #zoom-chip,
 body[data-role="popup"] #permission-banner { display: none !important; }
 body[data-role="popup"][data-popup="shelf"] #download-shelf {
   display: flex !important;
-  position: fixed; inset: 0; right: auto; bottom: auto;
+  position: fixed; top: 12px; left: 12px; right: auto; bottom: auto;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   align-items: center; max-width: 560px;
+  box-shadow: 0 18px 48px rgba(0,0,0,0.45), 0 2px 10px rgba(0,0,0,0.30);
+  border-color: color-mix(in srgb, var(--text) 16%, transparent);
 }
+/* Floating popup panels: the panel sits 12px inside its (opaque)
+   overlay view — never flush with the view's edges — so its drop
+   shadow has room to paint over the sampled page colour, and the
+   core insets the view itself 10px from the window edges, so page
+   is visible behind all four corners and the 16px radius actually
+   reads as rounded. No `bottom` here: the panel's height is
+   content-driven and the core sizes the view from the height the
+   page posts (a `bottom` would stretch the panel and leave dead
+   space). The stronger border (text at 16%, theme-adaptive) is what
+   defines the edge when the panel and the page are both dark. */
 body[data-role="popup"] .browser-menu {
-  position: fixed; top: 0; left: 0; right: 0; width: auto; box-sizing: border-box;
-  max-height: 100vh; overflow-y: auto;
-  background: var(--surface); border-radius: 14px;
+  position: fixed; top: 12px; left: 12px; right: 12px; width: auto; box-sizing: border-box;
+  max-height: calc(100vh - 24px); overflow-y: auto;
+  background: var(--surface); border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
+  box-shadow: 0 18px 48px rgba(0,0,0,0.45), 0 2px 10px rgba(0,0,0,0.30);
 }
 .popup-suggest {
-  position: fixed; top: 0; left: 0; right: 0; box-sizing: border-box;
-  max-height: 100vh; overflow-y: auto;
-  background: var(--surface); border-radius: 14px;
+  position: fixed; top: 12px; left: 12px; right: 12px; box-sizing: border-box;
+  max-height: calc(100vh - 24px); overflow-y: auto;
+  background: var(--surface); border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
+  box-shadow: 0 18px 48px rgba(0,0,0,0.45), 0 2px 10px rgba(0,0,0,0.30);
+}
+body[data-role="popup"] .tabmenu-box, body[data-role="popup"] .tabsearch-box {
+  top: 12px; left: 12px; right: 12px; bottom: auto;
+  border-color: color-mix(in srgb, var(--text) 16%, transparent);
+  box-shadow: 0 18px 48px rgba(0,0,0,0.45), 0 2px 10px rgba(0,0,0,0.30);
 }
 
 .drawer, .browser-menu, .suggest-box { background-color: var(--surface); opacity: 1; }
@@ -1282,7 +1310,9 @@ input { outline: none; }
   position: fixed; inset: 0; box-sizing: border-box;
   background: var(--surface); border: 1px solid var(--border-strong, var(--border));
   border-radius: 16px; padding: 5px; display: flex; flex-direction: column; gap: 1px;
-  overflow: hidden;
+  /* auto, not hidden: on a short window the core clamps the view and
+     the rows scroll instead of clipping (Round 7, laptop shot 4). */
+  overflow-y: auto;
 }
 .tabmenu-box button {
   display: flex; justify-content: space-between; align-items: center;
@@ -1307,7 +1337,13 @@ input { outline: none; }
 .tabsearch-item:hover, .tabsearch-item.active { background: var(--surface-hover); }
 .suggest-box, .browser-menu, .drawer { border-radius: 16px; overflow: hidden; }
 
-.browser-menu, .suggest-box, .tabsearch-box { box-shadow: none; }
+/* Round 7: the old `box-shadow: none` kill for these panels is gone.
+   Shadows were removed in an earlier round because the panels filled
+   their (opaque) views edge-to-edge, so a shadow had nowhere to go
+   and read as a hard line at the view bounds. The panels now sit 12px
+   inside their views (popup rules above), so the shadow paints over
+   the sampled page colour and is what makes the float read. */
 .drawer-body { gap: 12px; padding: 14px; }
 .drawer-tabs { padding: 8px 8px 0; gap: 3px; }
 .settings-group { gap: 7px; }
+

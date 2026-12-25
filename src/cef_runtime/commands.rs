@@ -99,6 +99,36 @@ pub(crate) fn post_close_overlays() {
     let _ = post_task(ThreadId::UI, Some(&mut task));
 }
 
+// Dev mode (`VESPER_DEV=1` / `--dev`): reload the chrome views
+// (topbar, sidebar, drawer, popup) so ui/ edits apply live. Runs
+// on the CEF UI thread. Content tabs are deliberately NOT reloaded.
+// An open menu/drawer closes on reload — acceptable in dev mode;
+// the views re-sync their state from /api/state on load.
+wrap_task! {
+    pub(crate) struct ReloadChromeTask {}
+    impl Task {
+        fn execute(&self) {
+            with_shell(|shell| {
+                for view in [
+                    &shell.topbar_view,
+                    &shell.chrome_view,
+                    &shell.drawer_view,
+                    &shell.popup_view,
+                ] {
+                    if let Some(browser) = view.browser() {
+                        browser.reload();
+                    }
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn post_reload_chrome() {
+    let mut task = ReloadChromeTask::new();
+    let _ = post_task(ThreadId::UI, Some(&mut task));
+}
+
 pub(crate) fn post_sync_fullscreen(active: bool) {
     let mut task = SyncFullscreenTask::new(active);
     let _ = post_task(ThreadId::UI, Some(&mut task));

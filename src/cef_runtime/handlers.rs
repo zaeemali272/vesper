@@ -769,10 +769,16 @@ fn media_permission_label(bits: u32) -> String {
         parts.push("camera");
     }
     if bits & (1 << 2) != 0 {
-        parts.push("desktop audio");
+        // "system audio" reads better in the banner ("wants to use your
+        // system audio") than the CEF constant name "desktop audio".
+        parts.push("system audio");
     }
     if bits & (1 << 3) != 0 {
-        parts.push("desktop video");
+        // "screen" reads better than "desktop video" ("wants to use your
+        // screen") and is accurate: CEF captures the whole screen (see
+        // the screen-share note in the audit — there is no source picker
+        // in Alloy mode, so a capture is always the entire screen).
+        parts.push("screen");
     }
     if parts.is_empty() {
         "device access".to_string()
@@ -1551,7 +1557,9 @@ mod tests {
         assert_eq!(media_permission_label(1), "microphone");
         assert_eq!(media_permission_label(2), "camera");
         assert_eq!(media_permission_label(3), "microphone and camera");
-        assert_eq!(media_permission_label(8), "desktop video");
+        assert_eq!(media_permission_label(8), "screen");
+        assert_eq!(media_permission_label(4), "system audio");
+        assert_eq!(media_permission_label(12), "system audio and screen");
         assert_eq!(media_permission_label(0), "device access");
     }
 

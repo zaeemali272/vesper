@@ -42,6 +42,13 @@ document.body.dataset.role = role;
 // and passes it as ?bg=rrggbb; paint the page that colour and the
 // rounded corners blend with the page. Without a bg param (sampling
 // unavailable, e.g. Wayland) keep transparent — the old behaviour.
+//
+// That sample is only colour-matching, not transparency. The corners
+// read as rounded because of the geometry around it (Round 7): the
+// core insets the view 10px from the window edges, the panel sits
+// 12px inside the view with a real drop shadow, and the panel has a
+// visible border and 16px radius — so page is visible behind all four
+// corners and the curve has contrast against it.
 if (role === "popup" || role === "drawer") {
   const bgParam = new URLSearchParams(location.search).get("bg");
   const overlayBg = /^[0-9a-f]{6}$/i.test(bgParam || "") ? `#${bgParam}` : null;
@@ -1731,6 +1738,11 @@ if (role === "hover" || role === "corner") {
     showDrawerPanel(
       ["settings", "adblock", "bookmarks", "history", "downloads", "extensions", "permissions"].includes(panel) ? panel : "settings",
     );
+    // The panel sits 12px inside its view (shadow room): a click on
+    // that margin is an outside click, so it closes the drawer.
+    document.addEventListener("mousedown", (e) => {
+      if (drawerEl && !drawerEl.contains(e.target)) closeDrawer();
+    });
   }
   if (role === "settings") {
     // The Site Permissions section never loaded: loadPermissions() was
@@ -2403,11 +2415,20 @@ function toggleBrowserMenu() {
     // guess was a few px short, so the last row was cut and a
     // scrollbar appeared. Re-posting the same kind only re-positions
     // the overlay (no reload), so this corrects itself once.
-    const h = browserMenu.scrollHeight + 2;
-    if (h !== state.menuH) {
-      state.menuH = h;
-      post("/api/popup", { kind: "menu", open: true, height: h });
-    }
+    // Measure twice: the first paint can measure short (fonts/layout
+    // still settling — a fresh open once measured 576px for a 591px
+    // menu and showed a scrollbar for 13 phantom pixels), so
+    // re-measure when fonts are ready and once more after 300ms.
+    const measureMenu = () => {
+      const h = browserMenu.scrollHeight + 2;
+      if (h !== state.menuH) {
+        state.menuH = h;
+        post("/api/popup", { kind: "menu", open: true, height: h });
+      }
+    };
+    measureMenu();
+    if (document.fonts?.ready) document.fonts.ready.then(measureMenu);
+    setTimeout(measureMenu, 300);
   }
 }
 function openBrowserMenu() {
@@ -2519,6 +2540,11 @@ if (role === "popup" && queryParams.get("panel") === "tabsearch") {
   list.className = "tabsearch-list";
   box.append(input, list);
   document.body.appendChild(box);
+  // The panel sits 12px inside its view (shadow room): a click on
+  // that margin is an outside click, so it closes the popup.
+  document.addEventListener("mousedown", (e) => {
+    if (!box.contains(e.target)) post("/api/popup", { kind: "tabsearch", open: false });
+  });
   let activeIdx = 0;
   const allTabs = () => tabData().tabs;
   let lastTabSig = "";
@@ -2660,6 +2686,11 @@ if (role === "popup" && (queryParams.get("panel") === "menu" || queryParams.get(
     const box = document.createElement("div");
     box.className = "suggest-box popup-suggest";
     document.body.appendChild(box);
+    // The panel sits 12px inside its view (shadow room): a click on
+    // that margin is an outside click, so it closes the popup.
+    document.addEventListener("mousedown", (e) => {
+      if (!box.contains(e.target)) post("/api/popup", { kind: "suggest", open: false });
+    });
     let lastSig = "";
     const renderPopupSuggest = async () => {
       try {
