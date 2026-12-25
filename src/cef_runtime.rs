@@ -10,10 +10,12 @@
 //! - `layout`   — layout/auto-hide/drawer sizing + view delegates
 //! - `commands` — UiCommand execution on the CEF UI thread
 //! - `handlers` — CEF client handlers (display, keyboard, privacy, ...)
+//! - `dev_reload` — dev-mode watcher: reload chrome views on ui/ edits
 //! - `app`      — App/BrowserProcessHandler/WindowDelegate + entry points
 
 mod app;
 mod commands;
+mod dev_reload;
 mod handlers;
 mod layout;
 mod screen;

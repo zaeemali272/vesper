@@ -23,6 +23,7 @@ use crate::theme::Theme;
 use crate::workspace::BrowserState;
 
 use super::commands::{self, CommandTask};
+use super::dev_reload;
 use super::handlers::VesperClient;
 use super::layout::{
     ContentDelegate, DrawerDelegate, HoverDelegate, SidebarDelegate, TopbarDelegate, apply_layout,
@@ -118,6 +119,11 @@ wrap_window_delegate! {
                 window.add_overlay_view(Some(&mut hover_top_v), DockingMode::CUSTOM, 1);
             // Native 14px RGBA corner masks rounding the content corners
             // (layout.rs positions/recolours them; hidden in PiP/fullscreen).
+            // NOTE: moving these before the drawer/popup overlays was
+            // tried in Round 7 and did NOT fix the black wedge in the
+            // menu's top-right corner (pixel-identical before/after).
+            // The actual fix is in layout.rs: position_corners hides any
+            // mask whose square overlaps an open popup/drawer view.
             let corner_buttons: [Option<cef::LabelButton>; 4] = std::array::from_fn(|i| {
                 super::layout::create_corner_button(i, self.initial.frame_bg)
             });
@@ -662,6 +668,13 @@ pub fn run_cef_browser(
             let _ = post_task(ThreadId::UI, Some(&mut task));
         }
     });
+
+    // Dev mode: watch ui/ and reload the chrome views live on change.
+    // Rust changes still need a rebuild + restart — this only covers
+    // the HTML/CSS/JS chrome.
+    if dev_reload::dev_mode_enabled() {
+        dev_reload::spawn_dev_reload_watcher();
+    }
 
     let root_cache = data_dir.join("cef_cache");
     let profile_cache = root_cache.join("default");

@@ -93,6 +93,13 @@ setup, the checks to run, and the standing UI rules.
 - `VESPER_GPU_TWEAKS=1` — enable GPU rasterization + VAAPI video decode
   features (try this if video playback is choppy; leave off if it tears)
 - `VESPER_SW_RENDER=1` — software rendering (debugging GPU issues)
+- `VESPER_DEV=1` (or `--dev`) — dev mode: watch `ui/` and reload the
+  chrome views (topbar, sidebar, drawer, popups) live whenever you
+  save a `.html`/`.css`/`.js` file. Content tabs are not reloaded, so
+  your pages keep their state; an open menu/drawer closes on reload.
+  Rust source changes are NOT covered — they still need
+  `cargo build` and a restart. Point `VESPER_UI_DIR` at the `ui/`
+  directory you are editing if it is not next to the binary.
 
 ## Project layout
 

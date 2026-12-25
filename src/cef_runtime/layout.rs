@@ -177,14 +177,24 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
     drawer_v.set_background_color(0);
     let popup_v: View = (&shell.popup_view).into();
     popup_v.set_background_color(0);
-    if shell.drawer_open {
-        position_drawer(shell);
-    }
-    if !shell.popup_kind.is_empty() {
-        position_popup(shell);
-    }
+    let drawer_rect = if shell.drawer_open {
+        position_drawer(shell)
+    } else {
+        None
+    };
+    let popup_rect = if !shell.popup_kind.is_empty() {
+        position_popup(shell)
+    } else {
+        None
+    };
     position_hover_strips(shell, top_h, side_w);
-    position_corners(shell, top_h, side_w, borderless);
+    // A corner mask whose painted square is covered by an open
+    // overlay is hidden: the overlay is opaque and paints over the
+    // mask anyway, so a visible mask would draw its dark frame colour
+    // across the popup's corner (Round 7: black wedge in the menu's
+    // top-right corner). The masks come back when the overlay closes
+    // (see refresh_corners).
+    position_corners(shell, top_h, side_w, borderless, &[drawer_rect, popup_rect]);
 
     top_v.invalidate_layout();
     chrome_v.invalidate_layout();
@@ -192,32 +202,165 @@ pub(crate) fn apply_layout(shell: &mut Shell) {
     shell.window.layout();
 }
 
+/// Room (px) inside an overlay view around the floating panel: the
+/// panel sits this far inside its (opaque) view so its CSS drop shadow
+/// has somewhere to paint, over the sampled page colour. Without it
+/// the shadow is clipped at the view bounds and the panel reads as
+/// docked, not floating (Rounds 5–6).
+pub(crate) const POPUP_SHADOW: i32 = 12;
+/// Gap (px) between an overlay view and the window edges / topbar.
+/// Page must be visible behind all four of the panel's corners, or
+/// the radius cannot be seen at all — Round 6's menu was flush
+/// against the right edge and the topbar, so its right-hand corners
+/// had nothing behind them and read as square.
+pub(crate) const POPUP_EDGE: i32 = 10;
+/// Fixed panel widths (px) for the menu kinds that do not size
+/// themselves; the view is the panel plus `POPUP_SHADOW` on each side.
+const MENU_PANEL_W: i32 = 238;
+const TABSEARCH_PANEL_W: i32 = 560;
+
+/// View rect for a floating popup: the panel rect grown by
+/// `POPUP_SHADOW` on every side, then clamped inside the window so at
+/// least `POPUP_EDGE` of page stays visible around the view. Pure, so
+/// the geometry is unit-testable without a CEF window.
+fn float_view_rect(
+    panel_x: i32,
+    panel_y: i32,
+    panel_w: i32,
+    panel_h: i32,
+    win_w: i32,
+    win_h: i32,
+) -> Rect {
+    let width = (panel_w + 2 * POPUP_SHADOW).min((win_w - 2 * POPUP_EDGE).max(0));
+    let height = (panel_h + 2 * POPUP_SHADOW).min((win_h - 2 * POPUP_EDGE).max(0));
+    let x =
+        (panel_x - POPUP_SHADOW).clamp(POPUP_EDGE, (win_w - width - POPUP_EDGE).max(POPUP_EDGE));
+    let y =
+        (panel_y - POPUP_SHADOW).clamp(POPUP_EDGE, (win_h - height - POPUP_EDGE).max(POPUP_EDGE));
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Three-dot menu: panel anchored 12px below the topbar (so the view's
+/// top edge lands exactly on the topbar's bottom edge, never over it)
+/// and 10px off the right window edge (never flush, Round 6's bug).
+/// `panel_h` is the height the menu page measured for its own content.
+/// Clamped to the space below the topbar: on a short window the menu
+/// must shrink and scroll internally, never run off the bottom edge
+/// (laptop shot 4: 'Fullscreen' half cut off, scrollbar showing).
+fn menu_view_rect(win_w: i32, win_h: i32, top_h: i32, panel_h: i32) -> Rect {
+    let panel_x = (win_w - MENU_PANEL_W - POPUP_EDGE).max(POPUP_EDGE);
+    let panel_y = top_h + POPUP_SHADOW;
+    let max_h = (win_h - panel_y - POPUP_EDGE - POPUP_SHADOW).max(0);
+    float_view_rect(
+        panel_x,
+        panel_y,
+        MENU_PANEL_W,
+        panel_h.min(max_h),
+        win_w,
+        win_h,
+    )
+}
+
+/// Tab context menu: panel anchored at the cursor, clamped inside the
+/// window with the edge gap — opening upward from the cursor when the
+/// cursor is low. Five rows (Duplicate / Pin / Close / Reopen / Sleep),
+/// 36px each plus 10px of panel padding; the height is clamped to the
+/// tallest panel the window can hold, so the rows never run off the
+/// bottom edge.
+fn tabmenu_view_rect(win_w: i32, win_h: i32, top_h: i32, cursor_x: i32, cursor_y: i32) -> Rect {
+    let max_h = (win_h - (top_h + POPUP_SHADOW) - POPUP_EDGE - POPUP_SHADOW).max(0);
+    let panel_h = (5 * 36 + 10).min(max_h);
+    let panel_x = cursor_x.clamp(
+        POPUP_EDGE,
+        (win_w - MENU_PANEL_W - POPUP_EDGE).max(POPUP_EDGE),
+    );
+    let panel_y = cursor_y.clamp(
+        top_h + POPUP_SHADOW,
+        (win_h - panel_h - POPUP_EDGE - POPUP_SHADOW).max(top_h + POPUP_SHADOW),
+    );
+    float_view_rect(panel_x, panel_y, MENU_PANEL_W, panel_h, win_w, win_h)
+}
+
+/// Tab search: centred panel, 12px below the topbar (view top on the
+/// topbar's bottom edge). `panel_h` is the height the page computed
+/// for its rows (capped at 440 by the page); clamped to the space
+/// below the topbar like the menu.
+fn tabsearch_view_rect(win_w: i32, win_h: i32, top_h: i32, panel_h: i32) -> Rect {
+    let panel_x = ((win_w - TABSEARCH_PANEL_W).max(0) / 2).max(POPUP_EDGE);
+    let panel_y = top_h + POPUP_SHADOW;
+    let max_h = (win_h - panel_y - POPUP_EDGE - POPUP_SHADOW).max(0);
+    float_view_rect(
+        panel_x,
+        panel_y,
+        TABSEARCH_PANEL_W,
+        panel_h.min(max_h),
+        win_w,
+        win_h,
+    )
+}
+
+/// Download shelf: small pill anchored bottom-right; the view stays
+/// 14px clear of the window edges (as before), the panel 12px further
+/// in for its shadow.
+fn shelf_view_rect(win_w: i32, win_h: i32, panel_w: i32, panel_h: i32) -> Rect {
+    let panel_x = (win_w - panel_w - 14 - POPUP_SHADOW).max(POPUP_EDGE);
+    let panel_y = (win_h - panel_h - 14 - POPUP_SHADOW).max(POPUP_EDGE);
+    float_view_rect(panel_x, panel_y, panel_w, panel_h, win_w, win_h)
+}
+
+/// Address-bar suggestions: panel anchored under the URL form the
+/// chrome measured (posted x/width); the view's top edge sits on the
+/// topbar's bottom edge, so the panel itself floats 12px below it.
+fn suggest_view_rect(
+    win_w: i32,
+    win_h: i32,
+    top_h: i32,
+    side_w: i32,
+    posted_x: i32,
+    panel_w: i32,
+    panel_h: i32,
+) -> Rect {
+    let panel_x = if posted_x > 0 { posted_x } else { side_w + 108 };
+    let panel_y = top_h + POPUP_SHADOW;
+    let max_h = (win_h - panel_y - POPUP_EDGE - POPUP_SHADOW).max(0);
+    float_view_rect(panel_x, panel_y, panel_w, panel_h.min(max_h), win_w, win_h)
+}
+
+/// Drawer: panel 10px clear of the sidebar/rail on the left and 10px
+/// off the bottom (view edges), bottom-anchored as before. `content_h`
+/// is the measured panel height (see `drawer_overlay_height`); clamped
+/// to the tallest panel the window can hold so it never runs off the top.
+fn drawer_view_rect(win_w: i32, win_h: i32, side_w: i32, content_h: i32) -> Rect {
+    let panel_w = DRAWER_OVERLAY_W;
+    let panel_x = side_w + POPUP_EDGE + POPUP_SHADOW;
+    let max_h = (win_h - 2 * POPUP_EDGE - 2 * POPUP_SHADOW).max(0);
+    let content_h = content_h.min(max_h);
+    let panel_y = (win_h - content_h - POPUP_EDGE - POPUP_SHADOW).max(POPUP_EDGE);
+    float_view_rect(panel_x, panel_y, panel_w, content_h, win_w, win_h)
+}
+
 /// Position the floating drawer overlay bottom-anchored (popping up
 /// from the footer), clear of the sidebar/rail, overlapping page
-/// content, clamped to the window.
+/// content, clamped to the window. The view is inset from the window
+/// edges and the panel sits 12px inside it (see `POPUP_SHADOW`), so
+/// the drawer floats with a shadow instead of docking against the
+/// sidebar and the bottom edge.
 pub(crate) fn position_drawer(shell: &Shell) -> Option<cef::Rect> {
     let Some(overlay) = &shell.drawer_overlay else {
         return None;
     };
     let (_top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
-    // Bottom-anchored, popping up from the footer buttons, and always
-    // clear of the sidebar/rail (never floating on top of it).
-    let x = side_w;
-    // Clamp to the window itself: the old forced 200px minimums made the
-    // overlay overflow on tiny windows.
-    let width = DRAWER_OVERLAY_W.min((win.width - x).max(0));
     // Size to the content the drawer measured (0 = the 500px
     // default); a short panel like "No bookmarks yet" must not
     // leave a tall empty drawer behind.
-    let height = drawer_overlay_height(shell.drawer_h, win.height);
-    let y = (win.height - height).max(0);
-    let rect = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
+    let content_h = drawer_overlay_height(shell.drawer_h, win.height);
+    let rect = drawer_view_rect(win.width, win.height, side_w, content_h);
     overlay.set_bounds(Some(&rect));
     Some(rect)
 }
@@ -228,6 +371,15 @@ pub(crate) fn position_drawer(shell: &Shell) -> Option<cef::Rect> {
 /// page. Must run while the overlay is still hidden (the pixel is the
 /// page, not the overlay). Returns the `#rrggbb` string, or `None`
 /// when sampling is unavailable.
+///
+/// Honest scope note: this is colour-matching, not transparency —
+/// windowed CEF surfaces are opaque, so the page never literally
+/// shows through. What makes the corners *read* as rounded is not
+/// this sample alone but the geometry around it: the view is inset
+/// from the window edges (`POPUP_EDGE`), the panel sits 12px inside
+/// the view (`POPUP_SHADOW`) with a real drop shadow, and the panel
+/// has a visible border and 16px radius. On a busy image background
+/// a single sampled colour can still be a shade off at one corner.
 fn sample_overlay_bg(rect: &cef::Rect) -> Option<String> {
     // A few px inside the overlay's top-left corner, on the page
     // rather than in the 8px content inset gap next to the sidebar
@@ -250,16 +402,18 @@ fn bg_param(bg: &Option<String>) -> String {
 }
 
 /// Floating popup (menu / suggestions) over the page, below the top bar.
-/// Returns the bounds the overlay was given, so callers can sample the
-/// page colour underneath before showing it.
+/// The view rect comes from the `*_view_rect` helpers: the panel plus
+/// 12px of shadow room on every side, inset 10px from the window edges
+/// so page shows behind all four corners. Returns the bounds the
+/// overlay was given, so callers can sample the page colour underneath
+/// before showing it.
 pub(crate) fn position_popup(shell: &Shell) -> Option<cef::Rect> {
     let Some(overlay) = &shell.popup_overlay else {
         return None;
     };
     let (top_h, side_w, _pad) = compute_sizes(shell);
     let win = shell.window.bounds();
-    let (x, width, height) = if shell.popup_kind == "tabsearch" {
-        let width = 560.min((win.width - 32).max(200));
+    let rect = if shell.popup_kind == "tabsearch" {
         // Honour the height the chrome measured (default 440); a short
         // list sizes down instead of leaving dead space below it.
         let h = if shell.popup_h > 0 {
@@ -267,7 +421,7 @@ pub(crate) fn position_popup(shell: &Shell) -> Option<cef::Rect> {
         } else {
             440
         };
-        ((win.width - width).max(0) / 2, width, h)
+        tabsearch_view_rect(win.width, win.height, top_h, h)
     } else if shell.popup_kind == "menu" {
         // Honour the height the chrome asked for. The chrome posts
         // 580 first (a rough guess), then the popup view measures its
@@ -278,30 +432,21 @@ pub(crate) fn position_popup(shell: &Shell) -> Option<cef::Rect> {
         } else {
             580
         };
-        ((win.width - 238).max(0), 238, h)
+        menu_view_rect(win.width, win.height, top_h, h)
     } else if shell.popup_kind == "tabmenu" {
         // Tab context menu: anchored at the cursor, clamped inside
-        // the window, same 238px width as the sidebar menu. Five
-        // rows (Duplicate / Pin / Close / Reopen / Sleep).
-        let width = 238;
-        let height = 5 * 36 + 10;
-        let x = shell.popup_x.clamp(8, (win.width - width - 8).max(8));
-        (x, width, height)
+        // the window with the edge gap.
+        tabmenu_view_rect(win.width, win.height, top_h, shell.popup_x, shell.popup_y)
     } else if shell.popup_kind == "shelf" {
         // Download shelf: a small pill anchored bottom-right of the
         // window, sized to its text by the chrome (self-measured).
         let width = shell.popup_w.clamp(200, 560);
         let height = shell.popup_h.clamp(30, 80);
-        ((win.width - width - 14).max(8), width, height)
+        shelf_view_rect(win.width, win.height, width, height)
     } else {
         // Address-bar suggestions: anchor under the URL form the
         // chrome measured (posted x/width); fall back to the old
         // left-of-window placement when nothing was posted.
-        let x = if shell.popup_x > 0 {
-            shell.popup_x
-        } else {
-            side_w + 108
-        };
         let h = if shell.popup_h > 0 {
             shell.popup_h
         } else {
@@ -310,26 +455,17 @@ pub(crate) fn position_popup(shell: &Shell) -> Option<cef::Rect> {
         let width = if shell.popup_w > 0 {
             shell.popup_w.clamp(280, 980)
         } else {
-            (win.width - x - 60).clamp(280, 980)
+            (win.width - (side_w + 108) - 60).clamp(280, 980)
         };
-        (x, width, h)
-    };
-    let rect = Rect {
-        x,
-        y: if shell.popup_kind == "tabsearch" {
-            top_h + 24
-        } else if shell.popup_kind == "tabmenu" {
-            // Anchored at the cursor (inside the 46px topbar), never
-            // above the top bar and never past the window bottom.
-            shell.popup_y.clamp(top_h, (win.height - height).max(top_h))
-        } else if shell.popup_kind == "shelf" {
-            // Bottom-right pill, 14px clear of the window edges.
-            (win.height - height - 14).max(top_h)
-        } else {
-            top_h
-        },
-        width,
-        height: height.min((win.height - top_h).max(0)),
+        suggest_view_rect(
+            win.width,
+            win.height,
+            top_h,
+            side_w,
+            shell.popup_x,
+            width,
+            h,
+        )
     };
     overlay.set_bounds(Some(&rect));
     Some(rect)
@@ -364,10 +500,11 @@ pub(crate) fn set_tabmenu_visible(
         let rect = position_popup(shell);
         // Sample the page colour under the menu's corner while it is
         // still hidden, so the corners blend with the page.
-        shell.popup_bg = rect.and_then(|r| sample_overlay_bg(&r));
+        shell.popup_bg = rect.as_ref().and_then(sample_overlay_bg);
         if let Some(overlay) = &shell.popup_overlay {
             overlay.set_visible(1);
         }
+        refresh_corners(shell, &[None, rect]);
         if let Some(frame) = shell.popup_view.browser().and_then(|b| b.main_frame()) {
             let bg = bg_param(&shell.popup_bg);
             frame.load_url(Some(&CefString::from(
@@ -382,6 +519,7 @@ pub(crate) fn set_tabmenu_visible(
         }
     } else if let Some(overlay) = &shell.popup_overlay {
         overlay.set_visible(0);
+        refresh_corners(shell, &[]);
     }
 }
 
@@ -400,11 +538,15 @@ pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
         // background that colour and its rounded corners blend with
         // the page instead of showing Blink's dark canvas.
         if !already_open {
-            shell.popup_bg = rect.and_then(|r| sample_overlay_bg(&r));
+            shell.popup_bg = rect.as_ref().and_then(sample_overlay_bg);
         }
         if let Some(overlay) = &shell.popup_overlay {
             overlay.set_visible(1);
         }
+        // Hide any content corner mask this overlay covers (see
+        // position_corners); a re-post only re-positions, so refresh
+        // on every open.
+        refresh_corners(shell, &[None, rect]);
         if kind == "suggest" {
             // Never steal focus from the address bar being typed in.
             let top_v: View = (&shell.topbar_view).into();
@@ -424,6 +566,7 @@ pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
         }
     } else if let Some(overlay) = &shell.popup_overlay {
         overlay.set_visible(0);
+        refresh_corners(shell, &[]);
     }
 }
 
@@ -468,12 +611,13 @@ pub(crate) fn set_drawer_visible(shell: &mut Shell, open: bool) {
         // already-open drawer must not re-sample — it would read the
         // drawer itself and paint the corners dark.
         if !shell.drawer_visible {
-            shell.drawer_bg = rect.and_then(|r| sample_overlay_bg(&r));
+            shell.drawer_bg = rect.as_ref().and_then(sample_overlay_bg);
         }
         shell.drawer_visible = true;
         if let Some(overlay) = &shell.drawer_overlay {
             overlay.set_visible(1);
         }
+        refresh_corners(shell, &[rect, None]);
         let view: View = (&shell.drawer_view).into();
         view.request_focus();
     } else {
@@ -481,6 +625,7 @@ pub(crate) fn set_drawer_visible(shell: &mut Shell, open: bool) {
         if let Some(overlay) = &shell.drawer_overlay {
             overlay.set_visible(0);
         }
+        refresh_corners(shell, &[]);
         shell.focus_active_content();
     }
 }
@@ -676,7 +821,30 @@ pub(crate) fn update_corner_images(shell: &Shell) {
 /// transparent overlay by `HPAD` on each side (shifted left by `HPAD`)
 /// and center-align the button so the 16x16 image renders unclipped at
 /// the exact corner.
-fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
+/// True when two rects share at least one pixel.
+fn rects_overlap(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+/// Re-evaluate the content corner masks against the given overlay
+/// rects (see `position_corners`). The open paths call this with the
+/// overlay they just showed; the close branches call it with `&[]`
+/// to bring the masks back — those paths do not run a full
+/// `apply_layout`, and without it a content corner would stay square
+/// after its menu closed.
+pub(crate) fn refresh_corners(shell: &Shell, covered: &[Option<Rect>]) {
+    let (top_h, side_w, _pad) = compute_sizes(shell);
+    let borderless = shell.pip || shell.fullscreen;
+    position_corners(shell, top_h, side_w, borderless, covered);
+}
+
+fn position_corners(
+    shell: &Shell,
+    top_h: i32,
+    side_w: i32,
+    borderless: bool,
+    covered: &[Option<Rect>],
+) {
     const HPAD: i32 = 8;
     let win = shell.window.bounds();
     let left = if side_w > 0 || borderless { 0 } else { 8 };
@@ -700,7 +868,29 @@ fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
                 width: CORNER_RADIUS + HPAD * 2,
                 height: CORNER_RADIUS,
             }));
-            overlay.set_visible(if borderless { 0 } else { 1 });
+            // The mask's painted square is the 16x16 image at (cx, cy).
+            // Hide it when an open overlay covers that square: the
+            // overlay is opaque and paints over the mask anyway, so a
+            // visible mask would draw its dark frame colour across the
+            // popup's own corner (Round 7: black wedge in the menu's
+            // top-right corner). The content corner underneath is
+            // hidden behind the overlay, so nothing is lost; the mask
+            // comes back via refresh_corners when the overlay closes.
+            let painted = Rect {
+                x: cx,
+                y: cy,
+                width: CORNER_RADIUS,
+                height: CORNER_RADIUS,
+            };
+            let hidden_by_overlay = covered
+                .iter()
+                .flatten()
+                .any(|rect| rects_overlap(&painted, rect));
+            overlay.set_visible(if borderless || hidden_by_overlay {
+                0
+            } else {
+                1
+            });
         }
     }
 }
@@ -708,6 +898,104 @@ fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_views_float_inside_the_window() {
+        // 1400x860 window, 46px topbar, 44px collapsed rail — the
+        // geometry the screenshots use.
+        // Menu: 238px panel, view 262 wide, 10px off the right edge,
+        // view top exactly on the topbar's bottom edge (never over it),
+        // panel 12px below the topbar.
+        let m = menu_view_rect(1400, 860, 46, 580);
+        assert_eq!((m.x, m.y, m.width, m.height), (1128, 46, 262, 604));
+        assert_eq!(m.x + m.width, 1400 - POPUP_EDGE);
+        // Tab search: centred, same top treatment.
+        let t = tabsearch_view_rect(1400, 860, 46, 300);
+        assert_eq!((t.x, t.y, t.width, t.height), (408, 46, 584, 324));
+        // Tab menu at the cursor: panel 12px below the topbar at
+        // minimum, view inside the window on every side.
+        let tm = tabmenu_view_rect(1400, 860, 46, 1300, 20);
+        assert_eq!((tm.x, tm.y, tm.width, tm.height), (1128, 46, 262, 214));
+        assert!(tm.x + tm.width <= 1400 - POPUP_EDGE);
+        // Shelf: view 14px clear of the right and bottom edges.
+        let s = shelf_view_rect(1400, 860, 320, 40);
+        assert_eq!((s.x, s.y, s.width, s.height), (1042, 782, 344, 64));
+        assert_eq!(s.x + s.width, 1400 - 14);
+        assert_eq!(s.y + s.height, 860 - 14);
+        // Suggestions: view top on the topbar's bottom edge, panel
+        // 12px below it; posted anchor honoured.
+        let sg = suggest_view_rect(1400, 860, 46, 44, 200, 500, 120);
+        assert_eq!((sg.x, sg.y, sg.width, sg.height), (188, 46, 524, 144));
+        // Drawer: view 10px clear of the rail (44px) and the bottom.
+        let d = drawer_view_rect(1400, 860, 44, 400);
+        assert_eq!((d.x, d.y, d.width, d.height), (54, 426, 364, 424));
+        assert_eq!(d.y + d.height, 860 - POPUP_EDGE);
+        // Short windows (laptop shot 4): the menu height clamps to the
+        // space below the topbar and the view never runs off the bottom
+        // edge — the panel scrolls internally instead of clipping.
+        // 700px tall: the 592px menu still fits whole, no scroll.
+        let m700 = menu_view_rect(1400, 700, 46, 592);
+        assert_eq!(
+            (m700.x, m700.y, m700.width, m700.height),
+            (1128, 46, 262, 616)
+        );
+        assert!(m700.y + m700.height <= 700 - POPUP_EDGE);
+        // 600px tall: the panel clamps to 520, view bottom on the edge gap.
+        let m600 = menu_view_rect(1400, 600, 46, 592);
+        assert_eq!(
+            (m600.x, m600.y, m600.width, m600.height),
+            (1128, 46, 262, 544)
+        );
+        assert_eq!(m600.y + m600.height, 600 - POPUP_EDGE);
+        // Tab menu near the bottom opens upward from the cursor.
+        let tm_low = tabmenu_view_rect(1400, 860, 46, 700, 800);
+        assert_eq!(
+            (tm_low.x, tm_low.y, tm_low.width, tm_low.height),
+            (688, 636, 262, 214)
+        );
+        assert_eq!(tm_low.y + tm_low.height, 860 - POPUP_EDGE);
+        // Tiny window: nothing escapes the window or goes negative.
+        let tiny = menu_view_rect(300, 200, 46, 580);
+        assert!(tiny.x >= 0 && tiny.y >= 0);
+        assert!(tiny.x + tiny.width <= 300 && tiny.y + tiny.height <= 200);
+    }
+
+    #[test]
+    fn rects_overlap_detects_shared_pixels() {
+        let a = Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        };
+        assert!(rects_overlap(
+            &a,
+            &Rect {
+                x: 15,
+                y: 15,
+                width: 10,
+                height: 10
+            }
+        ));
+        assert!(!rects_overlap(
+            &a,
+            &Rect {
+                x: 16,
+                y: 0,
+                width: 10,
+                height: 10
+            }
+        ));
+        assert!(!rects_overlap(
+            &a,
+            &Rect {
+                x: 0,
+                y: 16,
+                width: 10,
+                height: 10
+            }
+        ));
+    }
 
     #[test]
     fn drawer_height_uses_measured_content() {
