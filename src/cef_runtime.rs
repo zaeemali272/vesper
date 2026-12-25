@@ -16,7 +16,7 @@ mod app;
 mod commands;
 mod handlers;
 mod layout;
-mod shell;
+pub(crate) mod shell;
 
 pub use app::{run_cef_browser, run_cef_subprocess};
 

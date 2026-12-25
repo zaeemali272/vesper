@@ -89,6 +89,7 @@ const state = {
   downloads: [],
   drawerOpen: false,
   drawerPanel: "settings",
+  bannerKind: null, // "permission" | "extension" | null — what the banner shows
   themeMode: "dark",
   accent: "#8fd0a8",
   findOpen: false,
@@ -334,6 +335,9 @@ async function syncStats() {
       if (nextLoading.has(id)) state.optimisticLoading.delete(id);
     }
     state.statsLoaded = true;
+    // The shell is the source of truth for the drawer: an outside-click
+    // close leaves the local flag stale-true, so the poll corrects it.
+    if (typeof data.drawer_open === "boolean") state.drawerOpen = data.drawer_open;
     if (loadingChanged) {
       signatures.delete("tabs");
       signatures.delete("tabs-top");
@@ -385,12 +389,27 @@ async function syncStats() {
     const banner = el("permission-banner");
     if (banner) {
       const pending = data.pending_permission;
+      const pendingExt =
+        typeof data.pending_extension_install === "string" &&
+        data.pending_extension_install.length > 0
+          ? data.pending_extension_install
+          : null;
       if (Array.isArray(pending) && pending.length >= 2 && role !== "drawer") {
+        state.bannerKind = "permission";
         el("permission-text").textContent =
           `${pending[0]} wants to use your ${pending[1]}`;
         banner.classList.remove("hidden");
         if (role === "topbar") post("/api/suggest-expand", { height: 108 });
+      } else if (pendingExt && role !== "drawer") {
+        // Extension install awaiting confirmation: same banner, but the
+        // decision goes to /api/extension-install, not /api/permission.
+        state.bannerKind = "extension";
+        el("permission-text").textContent =
+          `A website wants to install extension ${pendingExt}`;
+        banner.classList.remove("hidden");
+        if (role === "topbar") post("/api/suggest-expand", { height: 108 });
       } else {
+        state.bannerKind = null;
         if (!banner.classList.contains("hidden") && role === "topbar") {
           post("/api/suggest-expand", { height: 0 });
         }
@@ -1762,18 +1781,30 @@ function permissionBannerVisible() {
   const banner = el("permission-banner");
   return !!banner && !banner.classList.contains("hidden");
 }
+// The banner shows one prompt at a time: a site permission or an
+// extension install awaiting confirmation. The decision must go to
+// the matching endpoint — an install allow must never land in the
+// permission store, and vice versa.
+function bannerEndpoint() {
+  return state.bannerKind === "extension"
+    ? "/api/extension-install"
+    : "/api/permission";
+}
 function dismissPermission() {
   // Dismiss is a deny: fail closed, never silently allow.
   el("permission-banner")?.classList.add("hidden");
-  post("/api/permission", { allow: false });
+  post(bannerEndpoint(), { allow: false });
+  state.bannerKind = null;
 }
 el("permission-allow")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
-  post("/api/permission", { allow: true });
+  post(bannerEndpoint(), { allow: true });
+  state.bannerKind = null;
 });
 el("permission-block")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
-  post("/api/permission", { allow: false });
+  post(bannerEndpoint(), { allow: false });
+  state.bannerKind = null;
 });
 el("permission-dismiss")?.addEventListener("click", dismissPermission);
 el("zoom-chip")?.addEventListener("click", () => post("/api/zoom", { level: 0 }));

@@ -68,6 +68,16 @@ pub(crate) fn post_destroy_tab(tab_id: String) {
     let _ = post_task(ThreadId::UI, Some(&mut task));
 }
 
+/// Close browsers queued by `Shell::destroy_tab`. Must run after the
+/// shell lock is released: `close_browser` can fire callbacks that
+/// re-enter the shell.
+pub(crate) fn drain_pending_close() {
+    let hosts = with_shell(|shell| std::mem::take(&mut shell.pending_close)).unwrap_or_default();
+    for host in hosts {
+        host.close_browser(1);
+    }
+}
+
 wrap_task! {
     pub(crate) struct CloseOverlaysTask {}
     impl Task {
@@ -223,6 +233,10 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             if let Some((next_id, workspace_id, url)) = next {
                 shell.ensure_tab(next_id, workspace_id, url);
                 shell.active_tab = Some(next_id.clone());
+            } else {
+                // No tab to activate: forget the closing tab instead of
+                // leaving active_tab pointing at a destroyed view.
+                shell.active_tab = None;
             }
             shell.show_tabs();
             apply_layout(shell);
@@ -351,7 +365,7 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                 }
             }
         }
-        UiCommand::FocusSearchBar => focus_search_bar(shell),
+        UiCommand::FocusSearchBar => focus_search_bar(shell, true),
         UiCommand::TogglePip => toggle_pip(shell),
         UiCommand::ToggleFullscreen => {
             let next = !shell.fullscreen;
@@ -363,6 +377,9 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             workspaces,
         } => clear_data(shell, *cache, *cookies, workspaces),
     });
+    // `destroy_tab` queues browsers for closing instead of closing
+    // them under the lock; drain the queue now that it is released.
+    drain_pending_close();
 }
 
 pub(crate) fn nav_action(shell: &Shell, action: &str) {
@@ -456,7 +473,9 @@ pub(crate) fn zoom_active(shell: &mut Shell, delta: f64) {
 
 /// Focus the URL input in whichever chrome bar the layout shows,
 /// transiently revealing it if auto-hidden (stored mode untouched).
-pub(crate) fn focus_search_bar(shell: &mut Shell) {
+/// `select_all` selects the whole address (Ctrl+L / Ctrl+E / Ctrl+K);
+/// Alt+D instead puts the caret at the end with nothing selected.
+pub(crate) fn focus_search_bar(shell: &mut Shell, select_all: bool) {
     shell.reveal = true;
     apply_layout(shell);
     let use_topbar = matches!(shell.layout.as_str(), "horizontal" | "hybrid" | "collapsed");
@@ -468,9 +487,14 @@ pub(crate) fn focus_search_bar(shell: &mut Shell) {
     let v: View = view.into();
     v.request_focus();
     if let Some(frame) = view.browser().and_then(|b| b.main_frame()) {
+        let select_js = if select_all {
+            "el.focus(); el.select();"
+        } else {
+            "el.focus(); const len = el.value.length; el.setSelectionRange(len, len);"
+        };
         let js = format!(
             "setTimeout(() => {{ const el = document.querySelector('{selector}'); \
-             if (el) {{ el.focus(); el.select(); }} }}, 20);"
+             if (el) {{ {select_js} }} }}, 20);"
         );
         frame.execute_java_script(Some(&CefString::from(js.as_str())), None, 0);
     }

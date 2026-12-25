@@ -27,16 +27,20 @@ pub fn extensions_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("extensions")
 }
 
+/// A bare Chrome Web Store extension id: exactly 32 lowercase letters a-p.
+pub fn is_valid_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.chars().all(|c| ('a'..='p').contains(&c))
+}
+
 /// Extract a 32-char [a-p] extension id from a raw id or a Web Store URL.
 pub fn parse_extension_id(input: &str) -> Option<String> {
     let input = input.trim();
-    let is_id = |s: &str| s.len() == 32 && s.chars().all(|c| ('a'..='p').contains(&c));
-    if is_id(input) {
+    if is_valid_extension_id(input) {
         return Some(input.to_string());
     }
     input
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .find(|part| is_id(part))
+        .find(|part| is_valid_extension_id(part))
         .map(str::to_string)
 }
 
@@ -260,6 +264,19 @@ mod tests {
             Some(id)
         );
         assert_eq!(parse_extension_id("not an id"), None);
+    }
+
+    #[test]
+    fn valid_extension_ids_are_strict() {
+        // The scheme handler gates installs on this: anything lax here
+        // reopens the silent-install hole.
+        assert!(is_valid_extension_id("bkdgflcldnnnapblkhphbgpggdiikppg"));
+        assert!(!is_valid_extension_id("bkdgflcldnnnapblkhphbgpggdiikpp")); // 31
+        assert!(!is_valid_extension_id("bkdgflcldnnnapblkhphbgpggdiikppgX")); // 33
+        assert!(!is_valid_extension_id("BKDCFLCLDNNNAPBLKHPHBGPGDIIKPPG")); // upper
+        assert!(!is_valid_extension_id("bkdgflcldnnnapblkhphbgpggdiikppq")); // 'q'
+        assert!(!is_valid_extension_id("bkdgflcldnnnapblkhphbgpggdiikpp1")); // digit
+        assert!(!is_valid_extension_id(""));
     }
 
     #[test]

@@ -42,6 +42,10 @@ pub static FIND_RESULT: Mutex<(i32, i32)> = Mutex::new((0, 0));
 pub static ZOOM_PERCENT: AtomicUsize = AtomicUsize::new(100);
 /// Pending site permission prompt: (origin, human label).
 pub static PENDING_PERMISSION: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Extension install awaiting user confirmation (extension id),
+/// requested via a `vesper://install-extension/<id>` navigation.
+/// Nothing is downloaded until the user allows it in the chrome UI.
+pub static PENDING_EXTENSION_INSTALL: Mutex<Option<String>> = Mutex::new(None);
 /// Remembered site permission decisions: "origin|label" -> allow.
 pub static PERMISSION_DECISIONS: Mutex<std::collections::BTreeMap<String, bool>> =
     Mutex::new(std::collections::BTreeMap::new());
@@ -57,6 +61,18 @@ pub fn load_permission_decisions(data_dir: &std::path::Path) {
     }
     if let Ok(mut slot) = PERMISSIONS_FILE.lock() {
         *slot = Some(file);
+    }
+}
+
+/// Restore persisted privacy toggles into the IPC atomics and the
+/// shared privacy engine. Called once at startup from `AppContext::new`.
+pub fn init_privacy_toggles(state: &BrowserState, privacy: &Arc<Mutex<PrivacyEngine>>) {
+    ADBLOCK_ENABLED.store(state.adblock_enabled, Ordering::Relaxed);
+    HTTPS_ONLY_ENABLED.store(state.https_only, Ordering::Relaxed);
+    STRIP_PARAMS_ENABLED.store(state.strip_params, Ordering::Relaxed);
+    if let Ok(mut engine) = privacy.lock() {
+        engine.https_only = state.https_only;
+        engine.strip_tracking_params = state.strip_params;
     }
 }
 
@@ -235,8 +251,6 @@ pub enum LiveEvent {
     /// Keyboard shortcut that mutates tab state: close, cycle-next,
     /// cycle-prev, reopen, new-tab, index-0..8, toggle-split, toggle-collapsed.
     Shortcut(String),
-    /// Web Store page asked to install into Vesper (vesper:// scheme).
-    InstallExtension(String),
 }
 
 static LIVE_TX: Mutex<Option<mpsc::Sender<LiveEvent>>> = Mutex::new(None);
@@ -247,6 +261,18 @@ pub fn send_live_event(event: LiveEvent) {
         && let Some(tx) = guard.as_ref()
     {
         let _ = tx.send(event);
+    }
+}
+
+/// Queue an extension install for user confirmation. Called from the
+/// CEF request handler after the user-gesture + id checks. Keeps the
+/// first pending request; later ones are dropped until it is answered.
+#[cfg_attr(not(feature = "cef"), allow(dead_code))]
+pub fn request_extension_install(id: String) {
+    if let Ok(mut slot) = PENDING_EXTENSION_INSTALL.lock()
+        && slot.is_none()
+    {
+        *slot = Some(id);
     }
 }
 
@@ -278,6 +304,9 @@ impl AppContext {
             *list = state.adblock_allowlist.clone();
         }
         load_permission_decisions(&data_dir);
+        // Restore the persisted privacy toggles (atomics + engine
+        // flags); without this a restart silently reset them to on.
+        init_privacy_toggles(&state, &privacy);
         Self {
             privacy,
             theme,
@@ -347,6 +376,8 @@ struct StatsResponse {
     find_ordinal: i32,
     zoom_percent: usize,
     pending_permission: Option<(String, String)>,
+    pending_extension_install: Option<String>,
+    drawer_open: bool,
     suggest_query: String,
     suggest_active: i32,
 }
@@ -505,8 +536,31 @@ fn persist_session(ctx: &AppContext, state: &BrowserState) {
     }
 }
 
+/// Resolve a chrome UI asset. Secure by default: prefer the `ui/`
+/// directory next to the executable (packaged installs), then the
+/// embedded copy. The old CWD-first lookup is gone — a crafted
+/// `ui/index.html` in the launch directory used to receive the live
+/// session token. Live iteration is still possible via an explicit
+/// `VESPER_UI_DIR` pointing at the directory holding the assets.
 fn load_ui_asset(rel_path: &str, fallback: &str) -> String {
-    std::fs::read_to_string(rel_path).unwrap_or_else(|_| fallback.to_string())
+    let name = rel_path.strip_prefix("ui/").unwrap_or(rel_path);
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("VESPER_UI_DIR")
+        && !dir.is_empty()
+    {
+        candidates.push(std::path::PathBuf::from(dir).join(name));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("ui").join(name));
+    }
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return text;
+        }
+    }
+    fallback.to_string()
 }
 
 fn sanitize_if_enabled(ctx: &AppContext, url: &str) -> String {
@@ -661,6 +715,18 @@ pub fn dispatch_request(
                 find_ordinal: FIND_RESULT.lock().map(|f| f.1).unwrap_or(0),
                 zoom_percent: ZOOM_PERCENT.load(Ordering::Relaxed),
                 pending_permission: PENDING_PERMISSION.lock().ok().and_then(|p| p.clone()),
+                pending_extension_install: PENDING_EXTENSION_INSTALL
+                    .lock()
+                    .ok()
+                    .and_then(|p| p.clone()),
+                // The shell is the source of truth for the drawer: the
+                // chrome's flag goes stale when the overlay is closed
+                // by an outside click, so the poll corrects it.
+                #[cfg(feature = "cef")]
+                drawer_open: crate::cef_runtime::shell::with_shell(|s| s.drawer_open)
+                    .unwrap_or(false),
+                #[cfg(not(feature = "cef"))]
+                drawer_open: false,
                 suggest_query: SUGGEST_QUERY
                     .lock()
                     .map(|q| q.0.clone())
@@ -967,8 +1033,11 @@ pub fn dispatch_request(
             struct PermRequest {
                 allow: bool,
             }
-            let req =
-                serde_json::from_str::<PermRequest>(body).unwrap_or(PermRequest { allow: false });
+            // A malformed body is a 400: never default to DENY and
+            // persist it, and never resolve a prompt nobody answered.
+            let Ok(req) = serde_json::from_str::<PermRequest>(body) else {
+                return bad_request();
+            };
             let pending = PENDING_PERMISSION
                 .lock()
                 .ok()
@@ -977,6 +1046,28 @@ pub fn dispatch_request(
                 remember_permission(&origin, &label, req.allow);
             }
             send_cmd(ctx, UiCommand::PermissionDecision { allow: req.allow });
+            json_ok("{}".into())
+        }
+        ("POST", "/api/extension-install") => {
+            #[derive(Deserialize)]
+            struct ExtensionInstallRequest {
+                allow: bool,
+            }
+            let Ok(req) = serde_json::from_str::<ExtensionInstallRequest>(body) else {
+                return bad_request();
+            };
+            let pending = PENDING_EXTENSION_INSTALL
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if req.allow
+                && let Some(id) = pending
+            {
+                let data_dir = ctx.data_dir.clone();
+                std::thread::spawn(move || {
+                    let _ = extensions::install_extension(&data_dir, &id);
+                });
+            }
             json_ok("{}".into())
         }
         ("POST", "/api/open-path") => {
@@ -1036,6 +1127,17 @@ pub fn dispatch_request(
             ADBLOCK_ENABLED.store(req.adblock_enabled, Ordering::Relaxed);
             HTTPS_ONLY_ENABLED.store(req.https_only, Ordering::Relaxed);
             STRIP_PARAMS_ENABLED.store(req.strip_params, Ordering::Relaxed);
+            if let Ok(mut engine) = ctx.privacy.lock() {
+                engine.https_only = req.https_only;
+                engine.strip_tracking_params = req.strip_params;
+            }
+            {
+                let mut state = ctx.state.lock().expect("state lock poisoned");
+                state.adblock_enabled = req.adblock_enabled;
+                state.https_only = req.https_only;
+                state.strip_params = req.strip_params;
+                persist_session(ctx, &state);
+            }
             json_ok(r#"{"ok":true}"#.into())
         }
         ("POST", "/api/clear-data") => {
@@ -1438,12 +1540,6 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
             ctx.bump();
             send_cmd(ctx, command);
         }
-        LiveEvent::InstallExtension(id) => {
-            let data_dir = ctx.data_dir.clone();
-            std::thread::spawn(move || {
-                let _ = extensions::install_extension(&data_dir, &id);
-            });
-        }
         LiveEvent::Shortcut(action) => {
             let mut commands: Vec<UiCommand> = Vec::new();
             let mut focus = false;
@@ -1808,5 +1904,98 @@ mod tests {
             r#"{"mode":"diagonal"}"#,
         );
         assert_eq!(status, "400 Bad Request");
+    }
+
+    #[test]
+    fn malformed_permission_body_is_rejected_without_persisting() {
+        let ctx = test_ctx();
+        // Seed a pending prompt; a malformed decision must not consume it.
+        if let Ok(mut slot) = PENDING_PERMISSION.lock() {
+            *slot = Some(("https://example.com".into(), "camera".into()));
+        }
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/permission",
+            "",
+            &auth_headers(&ctx),
+            "not json",
+        );
+        assert_eq!(status, "400 Bad Request");
+        assert_eq!(
+            PENDING_PERMISSION.lock().ok().and_then(|p| p.clone()),
+            Some(("https://example.com".into(), "camera".into()))
+        );
+        if let Ok(mut slot) = PENDING_PERMISSION.lock() {
+            *slot = None;
+        }
+    }
+
+    #[test]
+    fn extension_install_requires_confirmation_and_deny_clears_it() {
+        let ctx = test_ctx();
+        let id = "bkdgflcldnnnapblkhphbgpggdiikppg".to_string();
+        request_extension_install(id.clone());
+        assert_eq!(
+            PENDING_EXTENSION_INSTALL
+                .lock()
+                .ok()
+                .and_then(|p| p.clone()),
+            Some(id)
+        );
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/extension-install",
+            "",
+            &auth_headers(&ctx),
+            r#"{"allow":false}"#,
+        );
+        assert_eq!(status, "200 OK");
+        assert_eq!(
+            PENDING_EXTENSION_INSTALL
+                .lock()
+                .ok()
+                .and_then(|p| p.clone()),
+            None
+        );
+        // Malformed body is a 400.
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/extension-install",
+            "",
+            &auth_headers(&ctx),
+            "not json",
+        );
+        assert_eq!(status, "400 Bad Request");
+    }
+
+    #[test]
+    fn privacy_toggles_persist_to_state() {
+        let ctx = test_ctx();
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/privacy",
+            "",
+            &auth_headers(&ctx),
+            r#"{"adblock_enabled":false,"https_only":false,"strip_params":true}"#,
+        );
+        assert_eq!(status, "200 OK");
+        {
+            let state = ctx.state.lock().expect("state lock poisoned");
+            assert!(!state.adblock_enabled);
+            assert!(!state.https_only);
+            assert!(state.strip_params);
+        }
+        // Restore the defaults: the toggles are process-global atomics.
+        if let Ok(mut engine) = ctx.privacy.lock() {
+            engine.https_only = true;
+            engine.strip_tracking_params = true;
+        }
+        ADBLOCK_ENABLED.store(true, Ordering::Relaxed);
+        HTTPS_ONLY_ENABLED.store(true, Ordering::Relaxed);
+        STRIP_PARAMS_ENABLED.store(true, Ordering::Relaxed);
     }
 }

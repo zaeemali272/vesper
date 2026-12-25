@@ -80,7 +80,19 @@ pub struct BrowserState {
     /// Hosts where adblocking is disabled (uBlock-style per-site toggle).
     #[serde(default)]
     pub adblock_allowlist: Vec<String>,
+    /// Privacy toggles, persisted so a restart keeps them (previously
+    /// they lived only in IPC atomics and reset to on every launch).
+    #[serde(default = "default_true")]
+    pub adblock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub https_only: bool,
+    #[serde(default = "default_true")]
+    pub strip_params: bool,
     pub next_tab_seq: usize,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_auto_hide() -> String {
@@ -147,6 +159,9 @@ impl Default for BrowserState {
             theme_mode: default_theme_mode(),
             accent: default_accent(),
             adblock_allowlist: vec![],
+            adblock_enabled: true,
+            https_only: true,
+            strip_params: true,
             next_tab_seq: 2,
         }
     }
@@ -698,5 +713,16 @@ mod tests {
         assert_eq!(loaded.layout, "collapsed");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("json.bak"));
+    }
+
+    #[test]
+    fn privacy_toggles_default_to_on_for_old_sessions() {
+        // Sessions written before the toggles existed have no fields;
+        // they must load as on, matching the old behaviour.
+        let json = r##"{"workspaces":[],"active_workspace_id":"","split_tab_ids":null,"layout":"vertical","auto_hide":"none","bookmarks":[],"pinned":[],"history":[],"closed_tabs":[],"theme_mode":"dark","accent":"#8fd0a8","adblock_allowlist":[],"next_tab_seq":2}"##;
+        let state: BrowserState = serde_json::from_str(json).unwrap();
+        assert!(state.adblock_enabled);
+        assert!(state.https_only);
+        assert!(state.strip_params);
     }
 }

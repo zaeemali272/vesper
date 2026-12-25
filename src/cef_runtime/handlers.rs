@@ -318,17 +318,25 @@ wrap_request_handler! {
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             request: Option<&mut Request>,
-            _user_gesture: ::std::os::raw::c_int,
+            user_gesture: ::std::os::raw::c_int,
             _is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             // vesper://install-extension/<id> from the Web Store banner:
             // install into Vesper itself, never hand off to Chromium.
+            // This is a privileged action: a bare navigation (redirect,
+            // iframe, deceptive link) must never install anything
+            // silently. Require a real user gesture, a well-formed
+            // Web Store id, and an explicit confirmation in the chrome
+            // UI (see `ipc::request_extension_install`) before
+            // anything is downloaded.
             if let Some(req) = request {
                 let url = CefString::from(&req.url()).to_string();
                 if let Some(id) = url.strip_prefix("vesper://install-extension/") {
                     let id = id.trim_matches('/').to_string();
-                    if id.len() == 32 {
-                        send_live_event(LiveEvent::InstallExtension(id));
+                    if user_gesture != 0
+                        && crate::extensions::is_valid_extension_id(&id)
+                    {
+                        crate::ipc::request_extension_install(id);
                     }
                     return 1;
                 }
@@ -555,6 +563,7 @@ wrap_load_handler! {
                     .replace('<', "&lt;")
                     .replace('>', "&gt;")
                     .replace('"', "&quot;")
+                    .replace('\'', "&#39;")
             };
             let (title, hint) = match code {
                 -105 | -106 => (
@@ -695,6 +704,17 @@ wrap_permission_handler! {
                 return 1;
             }
             if let Ok(mut slot) = PENDING_CALLBACK.lock() {
+                // A second prompt must never strand the first callback:
+                // resolve it as denied before replacing it, so the
+                // requester gets an answer instead of hanging forever.
+                if let Some(old) = slot.take() {
+                    match old {
+                        PendingCallback::Media(cb, _) => cb.cont(0),
+                        PendingCallback::Prompt(cb) => {
+                            cb.cont(PermissionRequestResult::DENY)
+                        }
+                    }
+                }
                 *slot = Some(PendingCallback::Media(callback.clone(), requested_permissions));
             }
             if let Ok(mut pending) = PENDING_PERMISSION.lock() {
@@ -723,6 +743,16 @@ wrap_permission_handler! {
                 return 1;
             }
             if let Ok(mut slot) = PENDING_CALLBACK.lock() {
+                // See on_request_media_access_permission: never strand a
+                // superseded callback — deny it before replacing it.
+                if let Some(old) = slot.take() {
+                    match old {
+                        PendingCallback::Media(cb, _) => cb.cont(0),
+                        PendingCallback::Prompt(cb) => {
+                            cb.cont(PermissionRequestResult::DENY)
+                        }
+                    }
+                }
                 *slot = Some(PendingCallback::Prompt(callback.clone()));
             }
             if let Ok(mut pending) = PENDING_PERMISSION.lock() {
@@ -928,7 +958,7 @@ wrap_keyboard_handler! {
                 // Ctrl+T new tab, Ctrl+Shift+T reopen closed
                 return shortcut(if shift { "reopen-tab" } else { "new-tab" });
             }
-            if ctrl && key == 0x57 {
+            if ctrl && key == 0x57 && !shift {
                 return shortcut("close-tab"); // Ctrl+W
             }
             if ctrl && key == 0x09 {
@@ -961,8 +991,13 @@ wrap_keyboard_handler! {
             if ctrl && key == 0x22 {
                 return shortcut("cycle-next"); // Ctrl+PgDn
             }
-            if (ctrl && (key == 0x45 || key == 0x4B)) || (alt && key == 0x44) {
-                with_shell(commands::focus_search_bar); // Ctrl+E/K, Alt+D
+            if ctrl && (key == 0x45 || key == 0x4B) {
+                with_shell(|s| commands::focus_search_bar(s, true)); // Ctrl+E/K
+                return 1;
+            }
+            if alt && key == 0x44 {
+                // Alt+D: caret at the end, nothing selected.
+                with_shell(|s| commands::focus_search_bar(s, false));
                 return 1;
             }
             if ctrl && key == 0x47 {
@@ -1062,7 +1097,8 @@ wrap_keyboard_handler! {
                 return 1;
             }
             if ctrl && key == 0x4C && !shift {
-                with_shell(commands::focus_search_bar);
+                // Ctrl+L: focus the address bar with everything selected.
+                with_shell(|s| commands::focus_search_bar(s, true));
                 return 1;
             }
             0

@@ -230,7 +230,11 @@ pub(crate) fn position_popup(shell: &Shell) {
     } else if shell.popup_kind == "menu" {
         // Honour the height the chrome asked for (default 580, enough
         // for the full 18-item menu); the old fixed 452px scrolled it.
-        let h = if shell.popup_h > 0 { shell.popup_h } else { 580 };
+        let h = if shell.popup_h > 0 {
+            shell.popup_h
+        } else {
+            580
+        };
         ((win.width - 238).max(0), 238, h)
     } else {
         let x = side_w + 108;
