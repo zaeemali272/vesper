@@ -110,6 +110,7 @@ fn main() {
         "Theme      : accent={} bg={}",
         theme.accent, theme.background
     );
+    println!("UI source   : {}", ipc::ui_source_report());
     println!(
         "Workspaces : {} (active: {})",
         state.workspaces.len(),

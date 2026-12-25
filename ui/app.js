@@ -40,8 +40,11 @@ document.body.dataset.role = role;
 // CSS border-radius alone can never round the view's corners. The core
 // therefore samples the real page colour under the overlay's corner
 // and passes it as ?bg=rrggbb; paint the page that colour and the
-// rounded corners blend with the page. Without a bg param (sampling
-// unavailable, e.g. Wayland) keep transparent — the old behaviour.
+// rounded corners blend with the page. When sampling is unavailable
+// (e.g. Wayland) the core passes the theme background instead, so
+// the corners are at worst theme-coloured, never the dark canvas.
+// Without a bg param at all (an old core, or a hand-built URL) keep
+// transparent — the old behaviour.
 //
 // That sample is only colour-matching, not transparency. The corners
 // read as rounded because of the geometry around it (Round 7): the
@@ -115,8 +118,13 @@ const state = {
   downloads: [],
   drawerOpen: false,
   drawerPanel: "settings",
-  bannerKind: null, // "permission" | "extension" | null — what the banner shows
-  // Topbar strip (banner/zoom chip) height, to post suggest-expand
+  bannerKind: null, // "permission" | "extension" | null — what the permission card shows
+  popupKind: "", // popup overlay kind currently open, from /api/stats
+  pendingPermission: null, // [origin, label] of the pending prompt, or null
+  pendingExtInstall: null, // extension id awaiting install confirmation, or null
+  permCardW: 0, // last posted permission-card size (popup role re-posts on change)
+  permCardH: 0,
+  // Topbar strip (zoom chip) height, to post suggest-expand
   // only when the measured height changes. Download shelf "Downloaded"
   // display timer (0 = no completed download being shown) and last
   // posted overlay sizes, so the popup role only re-posts when its
@@ -464,47 +472,43 @@ async function syncStats() {
     document.querySelectorAll('[data-zoom="0"]').forEach((btn) => {
       btn.textContent = `${data.zoom_percent || 100}%`;
     });
-    const banner = el("permission-banner");
-    // The banner has exactly one home: the topbar strip (which grows to
-    // fit it). In vertical layout there is no topbar, so the sidebar
-    // view shows it with narrow CSS instead. Everywhere else (drawer,
-    // popup, newtab, settings, hover, corner) it stays hidden — in the
-    // 248px sidebar view it was clipped at the content boundary.
-    const topbarExists = document.body.dataset.layout !== "vertical";
-    const bannerHere = role === "topbar" || (role === "sidebar" && !topbarExists);
-    let bannerVisible = false;
-    if (banner) {
-      const pending = data.pending_permission;
-      const pendingExt =
-        typeof data.pending_extension_install === "string" &&
-        data.pending_extension_install.length > 0
-          ? data.pending_extension_install
-          : null;
-      if (Array.isArray(pending) && pending.length >= 2 && bannerHere) {
-        state.bannerKind = "permission";
-        el("permission-text").textContent =
-          `${pending[0]} wants to use your ${pending[1]}`;
-        banner.classList.remove("hidden");
-        bannerVisible = true;
-      } else if (pendingExt && bannerHere) {
-        // Extension install awaiting confirmation: same banner, but the
-        // decision goes to /api/extension-install, not /api/permission.
-        state.bannerKind = "extension";
-        el("permission-text").textContent =
-          `A website wants to install extension ${pendingExt}`;
-        banner.classList.remove("hidden");
-        bannerVisible = true;
-      } else {
-        state.bannerKind = null;
-        banner.classList.add("hidden");
-      }
+    // The permission prompt is a floating card in the popup overlay,
+    // not a strip in the topbar: the strip pushed the page down and
+    // never read as floating. The topbar/sidebar only *opens* the
+    // card (the popup view renders it); the card itself is posted
+    // from here so it appears even while the popup view is idle.
+    // Never post while an interactive overlay (menu, tab menu, tab
+    // search, suggestions) is open — the core ignores the post, and
+    // the prompt stays queued and appears when that overlay closes.
+    // Post on every poll until the card is open: a post made while a
+    // menu was open was ignored, so it must be retried once the menu
+    // closes. Once open, stop posting — the card sizes itself from
+    // the popup view, and a fresh 420x120 guess here would clobber
+    // its measured size on every poll.
+    const pending = data.pending_permission;
+    const pendingExt =
+      typeof data.pending_extension_install === "string" &&
+      data.pending_extension_install.length > 0
+        ? data.pending_extension_install
+        : null;
+    state.pendingPermission =
+      Array.isArray(pending) && pending.length >= 2 ? pending : null;
+    state.pendingExtInstall = pendingExt;
+    state.popupKind = data.popup_kind || "";
+    if (
+      (role === "topbar" || role === "sidebar") &&
+      (state.pendingPermission || state.pendingExtInstall) &&
+      state.popupKind !== "permission" &&
+      !["menu", "tabmenu", "tabsearch", "suggest"].includes(state.popupKind)
+    ) {
+      post("/api/popup", { kind: "permission", open: true, height: 120, width: 420 });
     }
-    // The strip grows to fit the banner/chip exactly, measured from
-    // the live DOM — never a hardcoded height. The old constant (108px)
-    // left ~50px of dead space below the pill while open, and the page
-    // stayed pushed down until the next poll after dismiss. Measure the
-    // visible strip content's bottom edge (the pill/chip sit at top:
-    // 54px inside the 46px topbar view) and post the exact extra height.
+    // The strip grows to fit the zoom chip exactly, measured from
+    // the live DOM — never a hardcoded height. (The permission pill
+    // used to live here too; it is a floating card now, so the strip
+    // is chip-only. The old constant, 108px, left ~50px of dead space
+    // below the pill while open, and the page stayed pushed down
+    // until the next poll after dismiss.)
     if (role === "topbar") updateStripHeight();
     const shelf = el("download-shelf");
     if (shelf) {
@@ -2188,19 +2192,15 @@ function bannerEndpoint() {
     ? "/api/extension-install"
     : "/api/permission";
 }
-/* Measure the topbar strip (permission banner / zoom chip) from the
-   live DOM and post the exact extra height. Called from renderAll on
-   every poll and immediately from the banner dismiss handlers, so the
-   page is never left pushed down after the pill goes away. */
+/* Measure the topbar strip (zoom chip only now — the permission
+   prompt is a floating card in the popup overlay, not a strip) from
+   the live DOM and post the exact extra height. Called on every poll
+   and immediately when the chip goes away, so the page is never left
+   pushed down after it disappears. */
 function updateStripHeight() {
   if (role !== "topbar") return;
-  const banner = el("permission-banner");
   const chip = el("zoom-chip");
   let stripH = 0;
-  if (banner && !banner.classList.contains("hidden")) {
-    const r = banner.getBoundingClientRect();
-    stripH = Math.max(stripH, Math.ceil(r.bottom) + 8 - 46);
-  }
   if (chip && !chip.classList.contains("hidden")) {
     const r = chip.getBoundingClientRect();
     stripH = Math.max(stripH, Math.ceil(r.bottom) + 8 - 46);
@@ -2217,18 +2217,23 @@ function dismissPermission() {
   el("permission-banner")?.classList.add("hidden");
   post(bannerEndpoint(), { allow: false });
   state.bannerKind = null;
+  // In the popup role the card is its own overlay: close it too, so
+  // it does not sit open and empty until the next poll.
+  if (role === "popup") post("/api/popup", { kind: "permission", open: false });
   updateStripHeight();
 }
 el("permission-allow")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
   post(bannerEndpoint(), { allow: true });
   state.bannerKind = null;
+  if (role === "popup") post("/api/popup", { kind: "permission", open: false });
   updateStripHeight();
 });
 el("permission-block")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
   post(bannerEndpoint(), { allow: false });
   state.bannerKind = null;
+  if (role === "popup") post("/api/popup", { kind: "permission", open: false });
   updateStripHeight();
 });
 el("permission-dismiss")?.addEventListener("click", dismissPermission);
@@ -2762,6 +2767,77 @@ if (role === "popup" && queryParams.get("panel") === "shelf") {
   // up to 2s away and the pill would open empty.
   document.body.dataset.popup = "shelf";
   syncStats();
+}
+if (role === "popup" && queryParams.get("panel") === "permission") {
+  // Permission prompt as a floating card: the same #permission-banner
+  // pill, rendered inside the popup overlay instead of the topbar
+  // strip, so it floats over the page and never pushes content down.
+  // The topbar/sidebar opens the overlay when a prompt is pending;
+  // this block renders the card, sizes the overlay to it, and closes
+  // the overlay when the prompt is gone. The card's buttons post the
+  // decision (Allow / Block / dismiss = deny, fail closed) and close
+  // the overlay; a click on the page closes it via the core, which
+  // denies the prompt it was showing (see set_popup_visible).
+  document.body.dataset.popup = "permission";
+  const renderPermissionCard = () => {
+    const banner = el("permission-banner");
+    if (!banner) return;
+    const pending = state.pendingPermission;
+    const pendingExt = state.pendingExtInstall;
+    if (pending) {
+      state.bannerKind = "permission";
+      el("permission-text").textContent =
+        `${pending[0]} wants to use your ${pending[1]}`;
+    } else if (pendingExt) {
+      // Extension install awaiting confirmation: same card, but the
+      // decision goes to /api/extension-install, not /api/permission.
+      state.bannerKind = "extension";
+      el("permission-text").textContent =
+        `A website wants to install extension ${pendingExt}`;
+    } else {
+      // Prompt answered or dismissed elsewhere: close the overlay
+      // instead of leaving an empty card over the page. (The core
+      // also denies on close when the prompt was still pending.)
+      if (state.permCardH !== 0) {
+        state.permCardH = 0;
+        state.permCardW = 0;
+        post("/api/popup", { kind: "permission", open: false });
+      }
+      banner.classList.add("hidden");
+      return;
+    }
+    banner.classList.remove("hidden");
+    // Size the overlay to the card: the opener's 420x120 guess is
+    // only a starting point; a long origin/label wraps and grows it.
+    // Measure the natural width first (max-content, like the shelf),
+    // then read the height at the current width — it converges in a
+    // poll or two as the core resizes the view to the posted size.
+    const prevWidth = banner.style.width;
+    banner.style.width = "max-content";
+    const naturalW = banner.offsetWidth + 2;
+    banner.style.width = prevWidth;
+    const w = Math.min(Math.max(naturalW, 340), 560);
+    const h = banner.offsetHeight + 2;
+    if (w !== state.permCardW || h !== state.permCardH) {
+      state.permCardW = w;
+      state.permCardH = h;
+      post("/api/popup", { kind: "permission", open: true, height: h, width: w });
+    }
+  };
+  // Poll the stats (which carry the pending prompt) and re-render.
+  // syncStats also runs the topbar/sidebar open logic, but that is
+  // role-gated, so this view never re-opens its own overlay.
+  const pollPermissionCard = async () => {
+    await syncStats();
+    renderPermissionCard();
+  };
+  setInterval(pollPermissionCard, 300);
+  pollPermissionCard();
+  // Escape dismisses the card (deny, fail closed) — the generic
+  // popup Escape handler only covers the menu/suggest panels.
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") dismissPermission();
+  });
 }
 
 document.querySelectorAll("[data-qa]").forEach((btn) => {

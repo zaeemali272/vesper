@@ -1152,16 +1152,12 @@ body[data-role="corner"] { background: transparent !important; }
   box-shadow: 0 14px 36px rgba(0,0,0,0.38); max-width: 92vw;
 }
 .permission-banner.hidden { display: none; }
-/* Vertical layout has no topbar strip, so the banner shows in the
-   248px sidebar view: full-width, wrapped, never clipped at the
-   content boundary. */
-body[data-role="sidebar"][data-layout="vertical"] .permission-banner {
-  left: 8px; right: 8px; transform: none; top: 54px;
-  flex-wrap: wrap; max-width: none;
-}
-body[data-role="sidebar"][data-layout="vertical"] .permission-banner .permission-text {
-  flex: 1 1 100%;
-}
+/* The banner never renders in the topbar/sidebar views: the prompt
+   is a floating card in the popup overlay (see below), not a strip.
+   Belt and braces — the JS never unhides it there, but a stray
+   unhide must not resurrect the strip that pushed the page down. */
+body[data-role="topbar"] #permission-banner,
+body[data-role="sidebar"] #permission-banner { display: none !important; }
 .download-shelf {
   position: fixed; right: 14px; bottom: 14px; z-index: 90;
   background: var(--surface); border: 1px solid var(--border); color: var(--text);
@@ -1223,11 +1219,38 @@ body[data-role="popup"] #drawer, body[data-role="popup"] #settings-page,
 body[data-role="popup"] #newtab-page { display: none !important; }
 body[data-role="popup"] .app { background: transparent; }
 /* The popup overlay shows exactly one surface: the shelf, chip and
-   banner never render inside it (the shelf used to cover tab-menu
-   rows and render twice). The shelf panel fills the overlay instead. */
+   banner never render inside it — except the permission card, which
+   is the popup's whole point when panel=permission (see below). The
+   shelf used to render twice and cover tab-menu rows. The shelf
+   panel fills the overlay instead. */
 body[data-role="popup"] #download-shelf,
 body[data-role="popup"] #zoom-chip,
 body[data-role="popup"] #permission-banner { display: none !important; }
+/* Permission prompt as a floating card (panel=permission): the pill
+   fills the view inset by 12px for its shadow, wraps instead of
+   clipping, and reads as a card over the page — never a strip that
+   pushes content down. Text on its own row, buttons right-aligned
+   below it, Chrome-style. */
+body[data-role="popup"][data-popup="permission"] #permission-banner {
+  display: flex !important;
+  position: fixed; top: 12px; left: 12px; right: 12px;
+  transform: none; max-width: none; flex-wrap: wrap;
+  justify-content: flex-end;
+  border-radius: 16px;
+  border-color: color-mix(in srgb, var(--text) 16%, transparent);
+  box-shadow: 0 18px 48px rgba(0,0,0,0.45), 0 2px 10px rgba(0,0,0,0.30);
+}
+body[data-role="popup"][data-popup="permission"] #permission-banner #permission-text {
+  flex: 1 1 100%;
+}
+/* The collapsed-layout rule gives .icon-btn `margin-inline: auto`,
+   which in a flex container absorbs all free space and overrides
+   justify-content — the dismiss button ended up pushed right while
+   Allow/Block sat left. Neutralise it here so the whole button row
+   packs right together. */
+body[data-role="popup"][data-popup="permission"] #permission-banner #permission-dismiss {
+  margin-inline: 0;
+}
 body[data-role="popup"][data-popup="shelf"] #download-shelf {
   display: flex !important;
   position: fixed; top: 12px; left: 12px; right: auto; bottom: auto;

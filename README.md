@@ -59,6 +59,15 @@ cargo run -- --update-filters
 # Build & run the native Chromium/CEF window
 cargo build --release --features cef
 cargo run --features cef -- --cef --url https://duckduckgo.com
+
+After `git pull`, rebuild **and restart**: pulling code does not rebuild
+the binary, and a running binary keeps serving the UI it was built
+with — the menus will look unchanged until you do. The binary prints
+which UI it serves at startup (`Vesper chrome UI: ...`): `embedded`
+means the copy baked in at build time, `VESPER_UI_DIR` / `exe-relative
+ui/` means a directory on disk, which shadows the embedded copy even
+after a rebuild — remove a stale `ui/` next to the binary if the log
+says the served UI differs from the build stamp.
 ```
 
 ### NixOS

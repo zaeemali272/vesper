@@ -146,6 +146,8 @@ wrap_window_delegate! {
                 popup_overlay,
                 popup_kind: String::new(),
                 popup_bg: None,
+                permission_prompt: None,
+                permission_ext_install: None,
                 drawer_bg: None,
                 popup_h: 0,
                 popup_x: 0,

@@ -24,6 +24,23 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const APP_JS: &str = include_str!("../ui/app.js");
 
+/// Hash of the chrome UI this binary was built with, written by
+/// `build.rs` (`ui_stamp.txt` in OUT_DIR). Compared at runtime with
+/// the hash of the UI actually served, so a stale binary or a stale
+/// `ui/` directory next to the executable is visible in the startup
+/// log instead of silently looking like "nothing changed".
+const UI_BUILD_STAMP: &str = include_str!(concat!(env!("OUT_DIR"), "/ui_stamp.txt"));
+
+/// FNV-1a, 64-bit. `build.rs` has the same function for the build-time
+/// side of the comparison — keep the two in sync.
+fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 pub static BLOCKED_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static ADBLOCK_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static HTTPS_ONLY_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -549,6 +566,12 @@ struct StatsResponse {
     pending_permission: Option<(String, String)>,
     pending_extension_install: Option<String>,
     drawer_open: bool,
+    /// Which popup overlay kind is open ("" when none). The chrome
+    /// needs it to know when an interactive overlay (menu, tab menu,
+    /// ...) is up, so it does not post a permission card over it.
+    popup_kind: String,
+    /// Which chrome UI copy is being served (see `ui_source_report`).
+    ui_source: String,
     suggest_query: String,
     suggest_active: i32,
 }
@@ -744,25 +767,63 @@ fn sweep_sleeping_tabs(ctx: &AppContext) {
 /// `ui/index.html` in the launch directory used to receive the live
 /// session token. Live iteration is still possible via an explicit
 /// `VESPER_UI_DIR` pointing at the directory holding the assets.
-fn load_ui_asset(rel_path: &str, fallback: &str) -> String {
+///
+/// Returns the text plus where it came from, so the startup log can
+/// say which copy is in use: `VESPER_UI_DIR`, `exe-relative ui/`, or
+/// `embedded`. A file-based copy shadows the embedded one even after
+/// a rebuild, so a stale `ui/` next to the binary is a real way to
+/// run old chrome on new code — see `ui_source_report`.
+fn load_ui_asset(rel_path: &str, fallback: &str) -> (String, &'static str) {
     let name = rel_path.strip_prefix("ui/").unwrap_or(rel_path);
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    let mut candidates: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
     if let Ok(dir) = std::env::var("VESPER_UI_DIR")
         && !dir.is_empty()
     {
-        candidates.push(std::path::PathBuf::from(dir).join(name));
+        candidates.push((std::path::PathBuf::from(dir).join(name), "VESPER_UI_DIR"));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("ui").join(name));
+        candidates.push((dir.join("ui").join(name), "exe-relative ui/"));
     }
-    for path in candidates {
+    for (path, source) in candidates {
         if let Ok(text) = std::fs::read_to_string(path) {
-            return text;
+            return (text, source);
         }
     }
-    fallback.to_string()
+    (fallback.to_string(), "embedded")
+}
+
+/// One-line report of which chrome UI is being served, for the startup
+/// log and `/api/stats`. Besides the per-file source it compares a
+/// hash of the served UI with the build stamp: when they differ, the
+/// served UI is not what this binary was built with — a pulled but
+/// un-rebuilt binary (served UI older than the repo) or a stale `ui/`
+/// directory shadowing a fresh build. Either way the user sees "the
+/// menus didn't change" with no other clue; this line is the clue.
+pub fn ui_source_report() -> String {
+    let mut parts = Vec::new();
+    let mut served_hash: u64 = 0xcbf29ce484222325;
+    for (rel, fallback) in [
+        ("ui/index.html", INDEX_HTML),
+        ("ui/styles.css", STYLES_CSS),
+        ("ui/app.js", APP_JS),
+    ] {
+        let (text, source) = load_ui_asset(rel, fallback);
+        served_hash = fnv1a(text.as_bytes(), served_hash);
+        parts.push(format!(
+            "{}={}",
+            rel.strip_prefix("ui/").unwrap_or(rel),
+            source
+        ));
+    }
+    let served = format!("{served_hash:016x}");
+    let verdict = if served == UI_BUILD_STAMP.trim() {
+        "matches build stamp"
+    } else {
+        "DIFFERS from build stamp — served UI is not what this binary was built with (rebuild, or remove a stale ui/ next to the binary)"
+    };
+    format!("{}; served-hash={} ({})", parts.join(", "), served, verdict)
 }
 
 fn sanitize_if_enabled(ctx: &AppContext, url: &str) -> String {
@@ -872,18 +933,19 @@ pub fn dispatch_request(
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             let html = load_ui_asset("ui/index.html", INDEX_HTML)
+                .0
                 .replace("\"__VESPER_TOKEN__\"", &format!("\"{}\"", ctx.token));
             ("200 OK", "text/html; charset=utf-8", html)
         }
         ("GET", "/styles.css") => (
             "200 OK",
             "text/css; charset=utf-8",
-            load_ui_asset("ui/styles.css", STYLES_CSS),
+            load_ui_asset("ui/styles.css", STYLES_CSS).0,
         ),
         ("GET", "/app.js") => (
             "200 OK",
             "application/javascript; charset=utf-8",
-            load_ui_asset("ui/app.js", APP_JS),
+            load_ui_asset("ui/app.js", APP_JS).0,
         ),
         ("GET", "/api/state") => {
             let since: u64 = query
@@ -952,6 +1014,12 @@ pub fn dispatch_request(
                     .unwrap_or(false),
                 #[cfg(not(feature = "cef"))]
                 drawer_open: false,
+                #[cfg(feature = "cef")]
+                popup_kind: crate::cef_runtime::shell::with_shell(|s| s.popup_kind.clone())
+                    .unwrap_or_default(),
+                #[cfg(not(feature = "cef"))]
+                popup_kind: String::new(),
+                ui_source: ui_source_report(),
                 suggest_query: SUGGEST_QUERY
                     .lock()
                     .map(|q| q.0.clone())
@@ -2145,6 +2213,7 @@ pub fn serve(ctx: Arc<AppContext>, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
     println!("Vesper UI/IPC server listening at http://{addr}");
+    println!("Vesper chrome UI: {}", ui_source_report());
     for stream in listener.incoming().flatten() {
         let ctx = Arc::clone(&ctx);
         std::thread::spawn(move || handle_client(stream, ctx));
@@ -2678,5 +2747,21 @@ mod tests {
         );
         assert_eq!(status, "200 OK");
         assert!(!ctx.state.lock().unwrap().active_tab().unwrap().sleeping);
+    }
+
+    #[test]
+    fn ui_source_report_matches_build_stamp_for_embedded_assets() {
+        // No VESPER_UI_DIR in this env and no ui/ next to the test
+        // binary, so all three assets come from the embedded copy and
+        // the served hash must match the build stamp. (With a
+        // VESPER_UI_DIR set, the served copy legitimately differs.)
+        if std::env::var("VESPER_UI_DIR").is_ok_and(|v| !v.is_empty()) {
+            return;
+        }
+        let report = ui_source_report();
+        assert!(report.contains("index.html=embedded"), "{report}");
+        assert!(report.contains("styles.css=embedded"), "{report}");
+        assert!(report.contains("app.js=embedded"), "{report}");
+        assert!(report.contains("matches build stamp"), "{report}");
     }
 }
