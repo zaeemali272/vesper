@@ -16,7 +16,8 @@ mod app;
 mod commands;
 mod handlers;
 mod layout;
-mod shell;
+mod screen;
+pub(crate) mod shell;
 
 pub use app::{run_cef_browser, run_cef_subprocess};
 
@@ -27,6 +28,7 @@ pub(crate) const CHROME_PORT: u16 = 7879;
 pub(crate) fn is_chrome_url(url: &str) -> bool {
     url.starts_with(&format!("http://127.0.0.1:{CHROME_PORT}"))
         || url.starts_with(&format!("http://localhost:{CHROME_PORT}"))
+        || url.starts_with(&format!("http://[::1]:{CHROME_PORT}"))
 }
 
 /// Parse `#rrggbb` into CEF's ARGB u32. Falls back to a dark surface.

@@ -34,6 +34,25 @@ if (role === "corner") {
 }
 document.body.dataset.role = role;
 
+// Overlay roles float over the page. Windowed CEF surfaces are opaque:
+// where the page background is transparent, Blink paints a default
+// dark canvas (#121212) instead of letting the page show through, so
+// CSS border-radius alone can never round the view's corners. The core
+// therefore samples the real page colour under the overlay's corner
+// and passes it as ?bg=rrggbb; paint the page that colour and the
+// rounded corners blend with the page. Without a bg param (sampling
+// unavailable, e.g. Wayland) keep transparent — the old behaviour.
+if (role === "popup" || role === "drawer") {
+  const bgParam = new URLSearchParams(location.search).get("bg");
+  const overlayBg = /^[0-9a-f]{6}$/i.test(bgParam || "") ? `#${bgParam}` : null;
+  if (overlayBg) {
+    document.documentElement.style.background = overlayBg;
+    document.body.style.background = overlayBg;
+  } else {
+    document.documentElement.style.background = "transparent";
+  }
+}
+
 /* Session token injected by the core into index.html. The core replaces
    every occurrence of the placeholder, including the variable name, so
    recover the token from the script text if the global is missing. */
@@ -56,6 +75,15 @@ const ICONS = {
 };
 
 const el = (id) => document.getElementById(id);
+/* Bind a listener only when the element exists. Hover/corner overlay
+   roles load this file with an empty body, so most chrome elements are
+   absent there — an unguarded addEventListener would throw and kill the
+   rest of the script (including theme sync). */
+const on = (id, event, fn, options) => {
+  const node = el(id);
+  if (node) node.addEventListener(event, fn, options);
+  return node;
+};
 const sidebarEl = el("sidebar");
 const topbarEl = el("topbar");
 const sidebarUrlInput = el("sidebar-url-input");
@@ -65,7 +93,8 @@ const statusMsgEl = el("settings-status");
 
 const state = {
   version: null,
-  layout: "vertical",
+  layout: "collapsed",
+  layoutBeforeCollapsed: "vertical",
   autoHide: "none",
   workspaces: [],
   activeWorkspaceId: "",
@@ -79,9 +108,30 @@ const state = {
   downloads: [],
   drawerOpen: false,
   drawerPanel: "settings",
+  bannerKind: null, // "permission" | "extension" | null — what the banner shows
+  // Topbar strip (banner/zoom chip) height, to post suggest-expand
+  // only when the measured height changes. Download shelf "Downloaded"
+  // display timer (0 = no completed download being shown) and last
+  // posted overlay sizes, so the popup role only re-posts when its
+  // content changes.
+  stripOpen: false,
+  stripH: 0, // last posted /api/suggest-expand height (px)
+  shelfDoneAt: 0,
+  shelfDoneFor: "", // path (or file name) the shelf timer belongs to
+  shelfW: 0,
+  shelfH: 0,
+  menuH: 0,
+  suggestH: 0,
+  tabsearchH: 0,
+  drawerH: 0,
   themeMode: "dark",
   accent: "#8fd0a8",
   findOpen: false,
+  // Find-in-page query per tab id: switching tabs restores that
+  // tab's query instead of showing the last tab's.
+  findByTab: {},
+  // Idle minutes after which a background tab sleeps (0 = never).
+  tabSleepTimeoutMins: 30,
   allowlist: [],
   loadingTabs: new Set(),
   optimisticLoading: new Set(),
@@ -119,16 +169,18 @@ async function post(path, body) {
   try {
     await api(path, { method: "POST", body: body ?? {} });
     setCoreOnline(true);
+    return true;
   } catch {
     setCoreOnline(false);
+    return false;
   }
 }
 
 function setCoreOnline(online) {
   if (state.coreOnline === online) return;
   state.coreOnline = online;
-  el("core-status").classList.toggle("hidden", online);
-  el("topbar-core-status").classList.toggle("hidden", online);
+  el("core-status")?.classList.toggle("hidden", online);
+  el("topbar-core-status")?.classList.toggle("hidden", online);
   if (online) document.body.classList.remove("loading");
 }
 
@@ -170,7 +222,8 @@ function isPrivateOrLocalHost(host) {
   if (parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
     const [a, b] = parts;
     return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) || (a === 169 && b === 254);
+      (a === 192 && b === 168) || (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127); // CGNAT 100.64.0.0/10
   }
   return false;
 }
@@ -273,6 +326,10 @@ async function syncState() {
         ws.tabs = (ws.tabs || []).filter((t) => !state.closedTabIds.has(t.id));
         for (const t of ws.tabs) present.add(t.id);
       }
+      // Find queries belong to tabs: forget them when the tab is gone.
+      for (const id of Object.keys(state.findByTab)) {
+        if (!present.has(id)) delete state.findByTab[id];
+      }
       // Poll confirms absence -> forget the id. If core still returns
       // it (POST not landed yet), keep filtering it out locally.
       for (const id of [...state.closedTabIds]) {
@@ -293,10 +350,34 @@ async function syncState() {
     state.bookmarks = s.bookmarks || [];
     state.pinned = s.pinned || [];
     state.history = s.history || [];
-    state.layout = LAYOUT_MODES.includes(s.layout) ? s.layout : "vertical";
+    state.layout = LAYOUT_MODES.includes(s.layout) ? s.layout : "collapsed";
+    // The server remembers the last non-collapsed layout (see
+    // "toggle-collapsed"); adopt it so Ctrl+B and the collapse button
+    // restore the same layout instead of drifting apart.
+    if (LAYOUT_MODES.includes(s.layout_before_collapsed) && s.layout_before_collapsed !== "collapsed") {
+      state.layoutBeforeCollapsed = s.layout_before_collapsed;
+    }
     state.autoHide = s.auto_hide || "none";
+    state.tabSleepTimeoutMins = Number.isFinite(s.tab_sleep_timeout_mins)
+      ? s.tab_sleep_timeout_mins
+      : 30;
+    syncSelect("opt-tab-sleep", String(state.tabSleepTimeoutMins));
+    document.querySelectorAll(".opt-tab-sleep-select").forEach((select) => {
+      if (document.activeElement !== select) select.value = String(state.tabSleepTimeoutMins);
+    });
     document.body.classList.remove("loading");
     state.stateLoaded = true;
+    // Per-tab find: switching tabs restores the new tab's query in
+    // the find bar (the page keeps its own highlights; only the
+    // chrome input is per-tab). Never fight the user mid-typing.
+    if (state.findOpen) {
+      const { input } = findElements();
+      if (input && document.activeElement !== input) {
+        const activeId = tabData().activeId;
+        const query = activeId ? (state.findByTab[activeId] || "") : "";
+        if (input.value !== query) input.value = query;
+      }
+    }
     renderChrome();
   } catch {
     setCoreOnline(false);
@@ -321,6 +402,9 @@ async function syncStats() {
       if (nextLoading.has(id)) state.optimisticLoading.delete(id);
     }
     state.statsLoaded = true;
+    // The shell is the source of truth for the drawer: an outside-click
+    // close leaves the local flag stale-true, so the poll corrects it.
+    if (typeof data.drawer_open === "boolean") state.drawerOpen = data.drawer_open;
     if (loadingChanged) {
       signatures.delete("tabs");
       signatures.delete("tabs-top");
@@ -359,39 +443,122 @@ async function syncStats() {
       if (node.textContent !== findText) node.textContent = findText;
     });
     const zoomChip = el("zoom-chip");
+    const chipVisible = (data.zoom_percent || 100) !== 100;
     if (zoomChip) {
       const pct = data.zoom_percent || 100;
       zoomChip.textContent = `${pct}%`;
-      zoomChip.classList.toggle("hidden", pct === 100 || role === "drawer");
+      // The chip lives in the topbar strip: in the sidebar view it sat
+      // on top of the address bar. No topbar in vertical layout means
+      // no chip there (the zoom % is still in the browser menu).
+      zoomChip.classList.toggle("hidden", !chipVisible || role !== "topbar");
     }
+    const zoomReset = el("zoom-reset");
+    if (zoomReset) zoomReset.textContent = `${data.zoom_percent || 100}%`;
+    document.querySelectorAll('[data-zoom="0"]').forEach((btn) => {
+      btn.textContent = `${data.zoom_percent || 100}%`;
+    });
     const banner = el("permission-banner");
+    // The banner has exactly one home: the topbar strip (which grows to
+    // fit it). In vertical layout there is no topbar, so the sidebar
+    // view shows it with narrow CSS instead. Everywhere else (drawer,
+    // popup, newtab, settings, hover, corner) it stays hidden — in the
+    // 248px sidebar view it was clipped at the content boundary.
+    const topbarExists = document.body.dataset.layout !== "vertical";
+    const bannerHere = role === "topbar" || (role === "sidebar" && !topbarExists);
+    let bannerVisible = false;
     if (banner) {
       const pending = data.pending_permission;
-      if (pending && role !== "drawer") {
+      const pendingExt =
+        typeof data.pending_extension_install === "string" &&
+        data.pending_extension_install.length > 0
+          ? data.pending_extension_install
+          : null;
+      if (Array.isArray(pending) && pending.length >= 2 && bannerHere) {
+        state.bannerKind = "permission";
         el("permission-text").textContent =
           `${pending[0]} wants to use your ${pending[1]}`;
         banner.classList.remove("hidden");
-        if (role === "topbar") post("/api/suggest-expand", { height: 64 });
+        bannerVisible = true;
+      } else if (pendingExt && bannerHere) {
+        // Extension install awaiting confirmation: same banner, but the
+        // decision goes to /api/extension-install, not /api/permission.
+        state.bannerKind = "extension";
+        el("permission-text").textContent =
+          `A website wants to install extension ${pendingExt}`;
+        banner.classList.remove("hidden");
+        bannerVisible = true;
       } else {
-        if (!banner.classList.contains("hidden") && role === "topbar") {
-          post("/api/suggest-expand", { height: 0 });
-        }
+        state.bannerKind = null;
         banner.classList.add("hidden");
       }
     }
+    // The strip grows to fit the banner/chip exactly, measured from
+    // the live DOM — never a hardcoded height. The old constant (108px)
+    // left ~50px of dead space below the pill while open, and the page
+    // stayed pushed down until the next poll after dismiss. Measure the
+    // visible strip content's bottom edge (the pill/chip sit at top:
+    // 54px inside the 46px topbar view) and post the exact extra height.
+    if (role === "topbar") updateStripHeight();
     const shelf = el("download-shelf");
     if (shelf) {
       const active = state.downloads.find((d) => !d.complete);
       const recent = state.downloads[0];
-      if (active && role !== "drawer") {
-        shelf.textContent = `Downloading ${active.file_name} · ${Math.max(0, Math.min(100, active.percent || 0))}%`;
-        shelf.classList.remove("hidden");
-      } else if (recent?.complete && shelf.dataset.doneFor !== recent.path && role !== "drawer") {
-        shelf.textContent = `Downloaded ${recent.file_name}`;
-        shelf.dataset.doneFor = recent.path;
-        shelf.classList.remove("hidden");
-        setTimeout(() => shelf.classList.add("hidden"), 6000);
-      } else if (!active) {
+      let shelfVisible = false;
+      if (active) {
+        shelfVisible = true;
+        state.shelfDoneAt = 0;
+        state.shelfDoneFor = "";
+      } else if (recent?.complete) {
+        // A fast download can start and finish between polls, so no
+        // poll ever sees it active: key the 6s "Downloaded" window to
+        // the download itself, or a second download never shows.
+        const key = recent.path || recent.file_name;
+        if (state.shelfDoneFor !== key) {
+          state.shelfDoneFor = key;
+          state.shelfDoneAt = Date.now();
+        }
+        shelfVisible = Date.now() - state.shelfDoneAt < 6000;
+      }
+      if (role === "sidebar" || role === "topbar") {
+        // The shelf is a floating overlay (bottom-right pill), not an
+        // in-view element: in-view it rendered twice (sidebar + content
+        // views) and covered tab-menu rows in the popup view. Re-post
+        // every poll: the core ignores the open while a menu is up (and
+        // the shelf comes back when the menu closes) and ignores the
+        // close while another kind is showing.
+        shelf.classList.add("hidden");
+        if (shelfVisible) {
+          post("/api/popup", { kind: "shelf", open: true, height: 40, width: 320 });
+        } else {
+          post("/api/popup", { kind: "shelf", open: false });
+        }
+      } else if (role === "popup" && queryParams.get("panel") === "shelf") {
+        // Popup role: fill the overlay with the pill and size the
+        // overlay to the text.
+        if (active) {
+          shelf.textContent = `Downloading ${active.file_name} · ${Math.max(0, Math.min(100, active.percent || 0))}%`;
+        } else if (recent?.complete) {
+          shelf.textContent = `Downloaded ${recent.file_name}`;
+        }
+        shelf.classList.toggle("hidden", !shelfVisible);
+        if (shelfVisible) {
+          // Measure the pill's natural size: it fills the overlay
+          // (inset:0), so size it to content first, read, then restore.
+          const prevWidth = shelf.style.width;
+          const prevHeight = shelf.style.height;
+          shelf.style.width = "max-content";
+          shelf.style.height = "auto";
+          const w = Math.min(shelf.offsetWidth + 2, 560);
+          const h = Math.min(shelf.offsetHeight + 2, 80);
+          shelf.style.width = prevWidth;
+          shelf.style.height = prevHeight;
+          if (w !== state.shelfW || h !== state.shelfH) {
+            state.shelfW = w;
+            state.shelfH = h;
+            post("/api/popup", { kind: "shelf", open: true, height: h, width: w });
+          }
+        }
+      } else {
         shelf.classList.add("hidden");
       }
     }
@@ -404,8 +571,16 @@ async function syncStats() {
 
 function syncToggle(id, value) {
   const input = el(id);
+  if (!input) return;
   if (document.activeElement === input) return; // never fight the user
   if (input.checked !== !!value) input.checked = !!value;
+}
+
+function syncSelect(id, value) {
+  const select = el(id);
+  if (!select) return;
+  if (document.activeElement === select) return; // never fight the user
+  if (select.value !== value) select.value = value;
 }
 
 /* Theme palettes — must match src/theme.rs exactly. Auto resolves
@@ -505,7 +680,16 @@ async function navigate(rawUrl) {
     renderTabs();
     renderLoadingState();
   }
-  await post("/api/navigate", { url: normalizeUrl(rawUrl) });
+  const ok = await post("/api/navigate", { url: normalizeUrl(rawUrl) });
+  if (!ok && tab) {
+    // Core unreachable: drop the optimistic spinner instead of leaving
+    // the tab stuck in a loading state forever.
+    state.optimisticLoading.delete(tab.id);
+    signatures.delete("tabs");
+    signatures.delete("tabs-top");
+    renderTabs();
+    renderLoadingState();
+  }
   syncState();
   syncStats();
 }
@@ -597,6 +781,7 @@ async function createTabOptimistic(url, title) {
 
 async function setLayout(mode) {
   if (!LAYOUT_MODES.includes(mode)) return;
+  if (mode !== "collapsed") state.layoutBeforeCollapsed = mode;
   state.layout = mode;
   document.body.dataset.layout = mode;
   renderLayoutChips();
@@ -609,14 +794,20 @@ function newTab() {
     .then(() => focusUrlInput());
 }
 
-function focusUrlInput() {
+function focusUrlInput(selectAll = true) {
   const input = role === "topbar" || state.layout === "hybrid" || state.layout === "collapsed"
     ? (role === "topbar" ? topbarUrlInput : sidebarUrlInput)
     : sidebarUrlInput;
   const visible = role === "topbar" ? topbarUrlInput : sidebarUrlInput;
   const target = visible.offsetParent !== null || role === "topbar" ? visible : input;
   target.focus();
-  target.select();
+  if (selectAll) {
+    target.select();
+  } else {
+    // Alt+D: cursor at the end, no selection box.
+    const len = target.value.length;
+    target.setSelectionRange(len, len);
+  }
 }
 
 /* ---------------- rendering ---------------- */
@@ -715,6 +906,7 @@ function renderTabs() {
       li.title = `${displayTitle(tab)}\n${tab.url}`;
       li.tabIndex = 0;
       li.dataset.focusKey = `tab:${tab.id}`;
+      li.dataset.tabId = tab.id;
       li.appendChild(faviconNode(tab.url, displayTitle(tab), loadingSet.has(tab.id)));
       const title = document.createElement("span");
       title.className = "tab-title";
@@ -766,9 +958,11 @@ function renderTabs() {
       const btn = document.createElement("button");
       btn.className = "topbar-tab tab-enter"
         + (tab.id === activeId ? " active" : "")
+        + (tab.sleeping ? " sleeping" : "")
         + (inSplit(tab.id) ? " in-split" : "");
       btn.title = `${displayTitle(tab)}\n${tab.url}`;
       btn.dataset.focusKey = `tab-top:${tab.id}`;
+      btn.dataset.tabId = tab.id;
       btn.appendChild(faviconNode(tab.url, displayTitle(tab), loadingSet.has(tab.id)));
       const title = document.createElement("span");
       title.className = "tab-title";
@@ -777,10 +971,20 @@ function renderTabs() {
       const closeBtn = document.createElement("span");
       closeBtn.className = "tab-action-btn tab-close";
       closeBtn.title = "Close tab (Ctrl+W)";
+      closeBtn.setAttribute("role", "button");
+      closeBtn.setAttribute("tabindex", "0");
+      closeBtn.setAttribute("aria-label", "Close tab");
       closeBtn.innerHTML = ICONS.close;
       closeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         closeTab(tab.id);
+      });
+      closeBtn.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeTab(tab.id);
+        }
       });
       btn.appendChild(closeBtn);
       btn.addEventListener("click", () => activateTab(tab.id));
@@ -921,10 +1125,11 @@ function showDrawerPanel(panel) {
   state.drawerPanel = panel;
   state.drawerOpen = true;
   drawerEl.classList.remove("hidden");
-  for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"]) {
+  for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions", "permissions"]) {
     el(`drawer-tab-${name}`).classList.toggle("active", name === panel);
     el(`panel-${name}`).classList.toggle("hidden", name !== panel);
   }
+  if (panel === "permissions") loadPermissions();
   const panelEl = el(`panel-${panel}`);
   if (panelEl) {
     panelEl.classList.remove("panel-enter");
@@ -932,9 +1137,54 @@ function showDrawerPanel(panel) {
     panelEl.classList.add("panel-enter");
   }
   syncStats();
+  syncDrawerHeight();
+}
+
+// Content height of a flex column: sum the visible children's heights
+// plus padding and gaps. (Reading scrollHeight on the flex-stretched
+// drawer under-measures: the body's flex-basis:0% collapses it, so a
+// tall panel measured short and its last row was cut off.)
+function measureContentHeight(el) {
+  const cs = getComputedStyle(el);
+  const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+  const gap = parseFloat(cs.rowGap) || 0;
+  let h = padY;
+  let first = true;
+  for (const child of el.children) {
+    if (child.classList.contains("hidden")) continue;
+    const ch = child.offsetHeight;
+    if (ch === 0) continue;
+    if (!first) h += gap;
+    h += ch;
+    first = false;
+  }
+  return h;
+}
+
+// Size the drawer overlay to its content: a short panel ("No bookmarks
+// yet") must not leave a tall empty drawer behind. Post only when it
+// moved by more than 2px to avoid a resize loop. Only post when the
+// core says the drawer is open: the drawer view runs at startup too,
+// and an unconditional post here opened the drawer on every launch
+// (and re-opened it after every close).
+function syncDrawerHeight() {
+  if (role !== "drawer" || !drawerEl) return;
+  if (!state.statsLoaded || !state.drawerOpen) return;
+  const tabs = drawerEl.querySelector(".drawer-tabs");
+  const panel = drawerEl.querySelector(".drawer-body:not(.hidden)");
+  if (!tabs || !panel) return;
+  const h = tabs.offsetHeight + measureContentHeight(panel) + 2;
+  if (Math.abs(h - state.drawerH) > 2) {
+    state.drawerH = h;
+    post("/api/drawer", { open: true, panel: state.drawerPanel, height: h });
+  }
 }
 
 function openDrawer(panel) {
+  // Track the flag in every role: the global Esc handler and
+  // maybePostHoverClose() read it, and the drawer view itself only sets
+  // it when it has focus.
+  state.drawerOpen = true;
   if (role === "drawer") {
     showDrawerPanel(panel);
   } else {
@@ -945,22 +1195,24 @@ function openDrawer(panel) {
 }
 
 function closeDrawer() {
-  if (role === "drawer") {
-    state.drawerOpen = false;
-    post("/api/drawer", { open: false });
-  }
+  state.drawerOpen = false;
+  post("/api/drawer", { open: false });
   maybePostHoverClose();
 }
 
 function toggleDrawer(panel) {
-  openDrawer(panel);
+  if (state.drawerOpen) {
+    closeDrawer();
+  } else {
+    openDrawer(panel);
+  }
 }
 
 /* ---------------- find ---------------- */
 function findElements() {
   return role === "topbar"
     ? { form: el("topbar-find-form"), input: el("topbar-find-input"), urlForm: el("topbar-url-form") }
-    : { form: el("sidebar-find-form"), input: el("sidebar-find-input"), urlForm: null };
+    : { form: el("sidebar-find-form"), input: el("sidebar-find-input"), urlForm: el("sidebar-url-form") };
 }
 
 function openFindBar() {
@@ -968,6 +1220,11 @@ function openFindBar() {
   state.findOpen = true;
   form.classList.remove("hidden");
   if (urlForm) urlForm.classList.add("hidden");
+  // Restore this tab's last query (queries persist per tab even
+  // after the bar is closed); a tab never searched starts empty.
+  const activeId = tabData().activeId;
+  const query = activeId ? (state.findByTab[activeId] || "") : "";
+  if (input.value !== query) input.value = query;
   input.focus();
   input.select();
 }
@@ -984,12 +1241,16 @@ function closeFindBar() {
 
 function runFind(forward) {
   const { input } = findElements();
+  // Remember the query for this tab, so switching tabs restores it.
+  const activeId = tabData().activeId;
+  if (activeId) state.findByTab[activeId] = input.value;
   post("/api/find", { query: input.value, forward, stop: false });
 }
 
 for (const prefix of ["sidebar", "topbar"]) {
   const form = el(`${prefix}-find-form`);
   const input = el(`${prefix}-find-input`);
+  if (!form || !input) continue;
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     runFind(!e.shiftKey);
@@ -1010,33 +1271,38 @@ for (const prefix of ["sidebar", "topbar"]) {
 }
 
 /* ---------------- wiring ---------------- */
-el("sidebar-url-form").addEventListener("submit", (e) => {
+on("sidebar-url-form", "submit", (e) => {
   e.preventDefault();
   navigate(sidebarUrlInput.value);
   sidebarUrlInput.blur();
 });
-el("topbar-url-form").addEventListener("submit", (e) => {
+on("topbar-url-form", "submit", (e) => {
   e.preventDefault();
   navigate(topbarUrlInput.value);
   topbarUrlInput.blur();
 });
 
 const navAction = (action) => post("/api/nav-action", { action });
-el("nav-back").addEventListener("click", () => navAction("back"));
-el("nav-forward").addEventListener("click", () => navAction("forward"));
-el("nav-reload").addEventListener("click", () => navAction(activeTabLoading() ? "stop" : "reload"));
-el("top-back").addEventListener("click", () => navAction("back"));
-el("top-forward").addEventListener("click", () => navAction("forward"));
-el("top-reload").addEventListener("click", () => navAction(activeTabLoading() ? "stop" : "reload"));
+on("nav-back", "click", () => navAction("back"));
+on("nav-forward", "click", () => navAction("forward"));
+on("nav-reload", "click", () => navAction(activeTabLoading() ? "stop" : "reload"));
+on("top-back", "click", () => navAction("back"));
+on("top-forward", "click", () => navAction("forward"));
+on("top-reload", "click", () => navAction(activeTabLoading() ? "stop" : "reload"));
 
 function toggleCollapsed() {
-  setLayout(state.layout === "collapsed" ? "hybrid" : "collapsed");
+  if (state.layout === "collapsed") {
+    setLayout(state.layoutBeforeCollapsed || "hybrid");
+  } else {
+    state.layoutBeforeCollapsed = state.layout;
+    setLayout("collapsed");
+  }
 }
-el("sidebar-collapse-btn").addEventListener("click", toggleCollapsed);
-el("top-sidebar-toggle").addEventListener("click", toggleCollapsed);
+on("sidebar-collapse-btn", "click", toggleCollapsed);
+on("top-sidebar-toggle", "click", toggleCollapsed);
 
-el("new-tab-btn").addEventListener("click", newTab);
-el("topbar-new-tab").addEventListener("click", newTab);
+on("new-tab-btn", "click", newTab);
+on("topbar-new-tab", "click", newTab);
 
 async function pinCurrent() {
   const tab = activeTab();
@@ -1046,7 +1312,7 @@ async function pinCurrent() {
   await post("/api/pinned", { action: "add", url, title });
   syncState();
 }
-el("pin-current-btn").addEventListener("click", pinCurrent);
+on("pin-current-btn", "click", pinCurrent);
 
 async function toggleBookmark() {
   const tab = activeTab();
@@ -1062,18 +1328,18 @@ async function toggleBookmark() {
   }
   syncState();
 }
-el("bookmark-btn").addEventListener("click", toggleBookmark);
-el("topbar-bookmark-btn").addEventListener("click", toggleBookmark);
+on("bookmark-btn", "click", toggleBookmark);
+on("topbar-bookmark-btn", "click", toggleBookmark);
 
-el("open-settings-btn").addEventListener("click", () => toggleDrawer("settings"));
-el("shield-badge").addEventListener("click", () => toggleDrawer("adblock"));
-el("open-bookmarks-btn").addEventListener("click", () => toggleDrawer("bookmarks"));
-el("open-downloads-btn").addEventListener("click", () => toggleDrawer("downloads"));
-el("open-history-btn").addEventListener("click", () => toggleDrawer("history"));
-for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"]) {
-  el(`drawer-tab-${name}`).addEventListener("click", () => showDrawerPanel(name));
+on("open-settings-btn", "click", () => toggleDrawer("settings"));
+on("shield-badge", "click", () => toggleDrawer("adblock"));
+on("open-bookmarks-btn", "click", () => toggleDrawer("bookmarks"));
+on("open-downloads-btn", "click", () => toggleDrawer("downloads"));
+on("open-history-btn", "click", () => toggleDrawer("history"));
+for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions", "permissions"]) {
+  on(`drawer-tab-${name}`, "click", () => showDrawerPanel(name));
 }
-el("drawer-close").addEventListener("click", closeDrawer);
+on("drawer-close", "click", closeDrawer);
 
 document.querySelectorAll("[data-set-layout]").forEach((btn) => {
   btn.addEventListener("click", () => setLayout(btn.dataset.setLayout));
@@ -1088,9 +1354,18 @@ document.querySelectorAll(".opt-autohide-select").forEach((select) => {
   });
 });
 
-el("zoom-in").addEventListener("click", () => post("/api/zoom", { level: 0.5 }));
-el("zoom-out").addEventListener("click", () => post("/api/zoom", { level: -0.5 }));
-el("zoom-reset").addEventListener("click", () => post("/api/zoom", { level: 0 }));
+document.querySelectorAll(".opt-tab-sleep-select").forEach((select) => {
+  select.addEventListener("change", async (e) => {
+    const mins = Math.max(0, parseInt(e.target.value, 10) || 0);
+    state.tabSleepTimeoutMins = mins;
+    await post("/api/tab-sleep", { timeout_mins: mins });
+    syncState();
+  });
+});
+
+on("zoom-in", "click", () => post("/api/zoom", { level: 0.5 }));
+on("zoom-out", "click", () => post("/api/zoom", { level: -0.5 }));
+on("zoom-reset", "click", () => post("/api/zoom", { level: 0 }));
 document.querySelectorAll("[data-zoom]").forEach((btn) => {
   btn.addEventListener("click", () => post("/api/zoom", { level: Number(btn.dataset.zoom) }));
 });
@@ -1108,15 +1383,17 @@ async function savePrivacySettings(sourcePrefix = "") {
     el(`${prefix}opt-strip`).checked = values.strip_params;
   }
   await post("/api/privacy", values);
-  statusMsgEl.textContent = "Settings saved.";
+  if (statusMsgEl) statusMsgEl.textContent = "Settings saved.";
   const adblockStatus = el("adblock-status");
   if (adblockStatus) adblockStatus.textContent = "Settings saved.";
+  const spStatus = el("sp-status");
+  if (spStatus) spStatus.textContent = "Settings saved.";
 }
 for (const id of ["opt-adblock", "opt-https", "opt-strip"]) {
-  el(id).addEventListener("change", () => savePrivacySettings(""));
+  on(id, "change", () => savePrivacySettings(""));
 }
 for (const id of ["sp-opt-adblock", "sp-opt-https", "sp-opt-strip"]) {
-  el(id).addEventListener("change", () => savePrivacySettings("sp-"));
+  on(id, "change", () => savePrivacySettings("sp-"));
 }
 
 async function clearData(statusEl) {
@@ -1125,15 +1402,15 @@ async function clearData(statusEl) {
   syncState();
   syncStats();
 }
-el("sp-btn-clear-data").addEventListener("click", () => clearData(el("sp-status")));
+on("sp-btn-clear-data", "click", () => clearData(el("sp-status")));
 
 async function updateFilters(statusEl) {
   if (statusEl) statusEl.textContent = "Updating filter lists…";
   await post("/api/update-filters", {});
   setTimeout(syncStats, 1500);
 }
-el("btn-update-filters").addEventListener("click", () => updateFilters(el("adblock-status")));
-el("sp-btn-update-filters").addEventListener("click", () => updateFilters(el("sp-status")));
+on("btn-update-filters", "click", () => updateFilters(el("adblock-status")));
+on("sp-btn-update-filters", "click", () => updateFilters(el("sp-status")));
 
 /* ---------------- theme controls ---------------- */
 document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
@@ -1167,7 +1444,11 @@ function currentSiteHost() {
   const tab = activeTab();
   const url = state.liveUrl || (tab ? tab.url : "");
   const host = hostOf(url);
-  if (!host || host === "127.0.0.1" || host === "localhost") return "";
+  // Only the chrome UI itself (served from the chrome origin) has no
+  // site; a website on 127.0.0.1 is a real site. The old blanket
+  // 127.0.0.1/localhost exclusion made the adblock panel say "No site"
+  // on every local page.
+  if (!host || url.startsWith(location.origin)) return "";
   return host.toLowerCase();
 }
 
@@ -1178,12 +1459,20 @@ function isAllowlisted(host) {
   });
 }
 
+let lastAdblockHost = "";
 function renderAdblockPanel() {
   const host = currentSiteHost();
   const power = el("adblock-power");
   const siteEl = el("adblock-site");
   const stateEl = el("adblock-state");
-  el("adblock-blocked-count").textContent = String(state.blocked || 0);
+  const blockedEl = el("adblock-blocked-count");
+  if (blockedEl) blockedEl.textContent = String(state.blocked || 0);
+  if (!power || !siteEl || !stateEl) return;
+  if (host !== lastAdblockHost) {
+    // New site (or no site): the old "reload to apply" note is stale.
+    lastAdblockHost = host;
+    el("adblock-reload-note")?.classList.add("hidden");
+  }
   if (!host) {
     power.disabled = true;
     power.classList.add("off");
@@ -1201,7 +1490,7 @@ function renderAdblockPanel() {
     : "Adblock is on for this site.";
 }
 
-el("adblock-power").addEventListener("click", async () => {
+on("adblock-power", "click", async () => {
   const host = currentSiteHost();
   if (!host) return;
   const wasOff = isAllowlisted(host);
@@ -1215,7 +1504,7 @@ el("adblock-power").addEventListener("click", async () => {
   await post("/api/adblock", { action: "toggle", host });
   syncStats();
 });
-el("adblock-reload-btn").addEventListener("click", async () => {
+on("adblock-reload-btn", "click", async () => {
   el("adblock-reload-note").classList.add("hidden");
   await navAction("reload");
 });
@@ -1257,20 +1546,20 @@ async function clearHistory() {
   await post("/api/clear-history", {});
   syncState();
 }
-el("btn-clear-history").addEventListener("click", () => {
+on("btn-clear-history", "click", () => {
   el("btn-clear-history").classList.add("hidden");
   el("history-clear-confirm").classList.remove("hidden");
 });
-el("btn-clear-history-cancel").addEventListener("click", () => {
+on("btn-clear-history-cancel", "click", () => {
   el("history-clear-confirm").classList.add("hidden");
   el("btn-clear-history").classList.remove("hidden");
 });
-el("btn-clear-history-confirm").addEventListener("click", async () => {
+on("btn-clear-history-confirm", "click", async () => {
   el("history-clear-confirm").classList.add("hidden");
   el("btn-clear-history").classList.remove("hidden");
   await clearHistory();
 });
-el("sp-btn-clear-history").addEventListener("click", async (e) => {
+on("sp-btn-clear-history", "click", async (e) => {
   const btn = e.currentTarget;
   if (btn.dataset.confirming !== "1") {
     btn.dataset.confirming = "1";
@@ -1288,7 +1577,7 @@ el("sp-btn-clear-history").addEventListener("click", async (e) => {
 });
 
 /* ---------------- full settings page ---------------- */
-el("btn-open-full-settings").addEventListener("click", async () => {
+on("btn-open-full-settings", "click", async () => {
   await createTabOptimistic("http://127.0.0.1:7879/?role=settings", "Settings");
   closeDrawer();
 });
@@ -1345,17 +1634,18 @@ function maybePostHoverClose() {
   post("/api/hover-reveal", { panel: hoverPanel(), open: false });
 }
 const hoverTarget = role === "topbar" ? topbarEl : role === "drawer" ? drawerEl : role === "settings" ? el("settings-page") : sidebarEl;
-hoverTarget.addEventListener("mouseenter", () => {
+hoverTarget?.addEventListener("mouseenter", () => {
   state.hovering = true;
   clearTimeout(hoverCloseTimer);
   if (hoverRelevant()) post("/api/hover-reveal", { panel: hoverPanel(), open: true });
 });
-hoverTarget.addEventListener("mouseleave", () => {
+hoverTarget?.addEventListener("mouseleave", () => {
   state.hovering = false;
   clearTimeout(hoverCloseTimer);
   hoverCloseTimer = setTimeout(maybePostHoverClose, 250);
 });
 for (const input of [sidebarUrlInput, topbarUrlInput]) {
+  if (!input) continue;
   input.addEventListener("blur", () => {
     clearTimeout(hoverCloseTimer);
     hoverCloseTimer = setTimeout(maybePostHoverClose, 250);
@@ -1369,8 +1659,14 @@ window.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     if (state.findOpen) { closeFindBar(); return; }
+    if (permissionBannerVisible()) { dismissPermission(); return; }
     if (state.drawerOpen) { closeDrawer(); return; }
     if (urlInputFocused()) document.activeElement.blur();
+    return;
+  }
+  if (e.altKey && key === "d") {
+    e.preventDefault();
+    focusUrlInput(false);
     return;
   }
   if (!mod) return;
@@ -1402,10 +1698,10 @@ window.addEventListener("keydown", (e) => {
     openFindBar();
   } else if (/^[1-9]$/.test(key)) {
     e.preventDefault();
-    const ws = activeWorkspace();
-    if (!ws || ws.tabs.length === 0) return;
-    const index = key === "9" ? ws.tabs.length - 1 : Math.min(Number(key) - 1, ws.tabs.length - 1);
-    activateTab(ws.tabs[index].id);
+    const { tabs } = tabData();
+    if (!tabs.length) return;
+    const index = key === "9" ? tabs.length - 1 : Math.min(Number(key) - 1, tabs.length - 1);
+    activateTab(tabs[index].id);
   }
 });
 
@@ -1433,8 +1729,13 @@ if (role === "hover" || role === "corner") {
   if (role === "drawer") {
     const panel = queryParams.get("panel");
     showDrawerPanel(
-      ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"].includes(panel) ? panel : "settings",
+      ["settings", "adblock", "bookmarks", "history", "downloads", "extensions", "permissions"].includes(panel) ? panel : "settings",
     );
+  }
+  if (role === "settings") {
+    // The Site Permissions section never loaded: loadPermissions() was
+    // only called when the drawer panel switched to it.
+    loadPermissions();
   }
 
   /* ---------------- polling ---------------- */
@@ -1444,6 +1745,7 @@ if (role === "hover" || role === "corner") {
   }
   async function pollStats() {
     await syncStats();
+    if (role === "drawer") syncDrawerHeight();
     const busy = state.loadingTabs.size > 0 || state.optimisticLoading.size > 0;
     setTimeout(pollStats, busy ? 500 : 2000);
   }
@@ -1486,6 +1788,21 @@ function renderExtensions(list) {
       desc.className = "ext-desc";
       desc.textContent = ext.description || ext.id;
       meta.append(name, desc);
+      // What the extension can do: API permissions + the sites it
+      // can read/change. Nothing here is hidden from the user.
+      const perms = [...(ext.permissions || []), ...(ext.host_permissions || [])];
+      if (perms.length) {
+        const perm = document.createElement("div");
+        perm.className = "ext-perms";
+        perm.textContent = `Can access: ${perms.join(", ")}`;
+        meta.appendChild(perm);
+      }
+      if (ext.optional_permissions && ext.optional_permissions.length) {
+        const opt = document.createElement("div");
+        opt.className = "ext-perms ext-perms-optional";
+        opt.textContent = `May ask for later: ${ext.optional_permissions.join(", ")}`;
+        meta.appendChild(opt);
+      }
       const toggle = document.createElement("input");
       toggle.type = "checkbox";
       toggle.className = "switch";
@@ -1493,13 +1810,22 @@ function renderExtensions(list) {
       toggle.title = "Enable/disable (applies on restart)";
       toggle.addEventListener("change", () =>
         extAction({ action: "toggle", id: ext.id, enabled: toggle.checked }));
+      const update = document.createElement("button");
+      update.type = "button";
+      update.className = "chip-btn";
+      update.textContent = "Update";
+      update.title = "Download the latest version from the Web Store (only if newer)";
+      update.addEventListener("click", () => {
+        extStatus("Checking for an update…");
+        extAction({ action: "update", id: ext.id });
+      });
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "chip-btn danger-chip";
       remove.textContent = "Remove";
       remove.addEventListener("click", () =>
         extAction({ action: "remove", id: ext.id }));
-      li.append(meta, toggle, remove);
+      li.append(meta, toggle, update, remove);
       ul.appendChild(li);
     }
   }
@@ -1514,7 +1840,18 @@ async function extAction(payload) {
   try {
     const data = await apiJson("/api/extensions", payload);
     renderExtensions(data.extensions || []);
-    extStatus("Done — restart Vesper to apply.");
+    if (data.update) {
+      extStatus(`${data.update.message} — restart Vesper to apply.`);
+    } else if (data.updates) {
+      const done = data.updates.filter((u) => u.updated).length;
+      extStatus(
+        done
+          ? `${done} extension${done === 1 ? "" : "s"} updated — restart Vesper to apply.`
+          : "All extensions are up to date.",
+      );
+    } else {
+      extStatus("Done — restart Vesper to apply.");
+    }
   } catch (err) {
     extStatus(err.message);
   }
@@ -1537,6 +1874,129 @@ for (const [inputId, btnId] of [["ext-input", "ext-install-btn"], ["sp-ext-input
   });
 }
 loadExtensions();
+
+const extUpdateAllBtn = el("ext-update-all-btn");
+if (extUpdateAllBtn) {
+  extUpdateAllBtn.addEventListener("click", async () => {
+    extStatus("Checking all extensions for updates…");
+    await extAction({ action: "update-all" });
+  });
+}
+
+/* ---------------- site permissions ---------------- */
+function permStatus(msg) {
+  for (const id of ["perm-status", "sp-perm-status"]) {
+    const node = el(id);
+    if (node) node.textContent = msg;
+  }
+}
+
+function renderPermissions(list) {
+  for (const [listId, countId] of [["perm-list", "perm-count"], ["sp-perm-list", "sp-perm-count"]]) {
+    const ul = el(listId);
+    if (!ul) continue;
+    const count = el(countId);
+    if (count) {
+      count.textContent = list.length
+        ? `${list.length} remembered decision${list.length === 1 ? "" : "s"}`
+        : "No remembered decisions.";
+    }
+    ul.textContent = "";
+    if (!list.length) {
+      const li = document.createElement("li");
+      li.className = "ext-empty";
+      li.textContent = "Nothing remembered yet — decisions appear here after you answer a permission prompt.";
+      ul.appendChild(li);
+      continue;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    for (const perm of list) {
+      const li = document.createElement("li");
+      li.className = "perm-item";
+      const meta = document.createElement("div");
+      meta.className = "perm-meta";
+      const origin = document.createElement("div");
+      origin.className = "perm-origin";
+      origin.textContent = perm.origin;
+      const label = document.createElement("div");
+      label.className = "perm-label";
+      label.textContent = perm.label;
+      meta.append(origin, label);
+      const badge = document.createElement("span");
+      badge.className = "perm-badge" + (perm.allow ? " perm-allow" : " perm-block");
+      badge.textContent = perm.allow ? "Allowed" : "Blocked";
+      // Expiry picker: values are absolute times computed from now,
+      // the selected one is the bucket the stored expiry falls in.
+      const expiry = document.createElement("select");
+      expiry.className = "select-input perm-expiry";
+      expiry.setAttribute("aria-label", "Expiry");
+      const options = [
+        ["", "Never"],
+        [String(now + 86400), "1 day"],
+        [String(now + 7 * 86400), "7 days"],
+        [String(now + 30 * 86400), "30 days"],
+      ];
+      for (const [value, text] of options) {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = text;
+        expiry.appendChild(opt);
+      }
+      const remaining = perm.expires_at ? perm.expires_at - now : null;
+      expiry.value = remaining === null
+        ? ""
+        : remaining <= 36 * 3600
+          ? options[1][0]
+          : remaining <= 10 * 86400
+            ? options[2][0]
+            : options[3][0];
+      expiry.title = perm.expires_at
+        ? `Expires ${new Date(perm.expires_at * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`
+        : "Never expires";
+      expiry.addEventListener("change", async () => {
+        const expiresAt = expiry.value ? Number(expiry.value) : null;
+        await permAction({
+          action: "expiry",
+          origin: perm.origin,
+          label: perm.label,
+          expires_at: expiresAt,
+        });
+      });
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "chip-btn danger-chip";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () =>
+        permAction({ action: "revoke", origin: perm.origin, label: perm.label }));
+      li.append(meta, badge, expiry, revoke);
+      ul.appendChild(li);
+    }
+  }
+}
+
+async function permAction(payload) {
+  try {
+    const data = await apiJson("/api/permissions", payload);
+    renderPermissions(data.permissions || []);
+    permStatus(payload.action === "clear" ? "All decisions cleared." : "");
+  } catch (err) {
+    permStatus(err.message);
+  }
+}
+
+async function loadPermissions() {
+  try {
+    const data = await apiJson("/api/permissions");
+    renderPermissions(data.permissions || []);
+  } catch { /* core offline */ }
+}
+
+for (const id of ["perm-clear-all-btn", "sp-perm-clear-all-btn"]) {
+  const btn = el(id);
+  if (btn) {
+    btn.addEventListener("click", () => permAction({ action: "clear" }));
+  }
+}
 
 const settingsSearch = el("settings-search");
 if (settingsSearch) {
@@ -1586,8 +2046,25 @@ function attachSuggestions(prefix) {
   const syncPopup = () => {
     if (!floating) return;
     post("/api/suggest-query", { query: input.value, active });
+    if (!items.length) {
+      if (popupOpen) {
+        popupOpen = false;
+        post("/api/popup", { kind: "suggest", open: false });
+      }
+      return;
+    }
     popupOpen = true;
-    post("/api/popup", { kind: "suggest", open: true, height: items.length * 68 + 12 });
+    // Anchor under the URL form: the topbar view spans the window, so
+    // its rect is already window coordinates. Rows are ~50px tall (the
+    // old 68px guess left a dead slab below the list).
+    const rect = form.getBoundingClientRect();
+    post("/api/popup", {
+      kind: "suggest",
+      open: true,
+      height: items.length * 51 + 11,
+      x: Math.round(rect.left),
+      width: Math.round(rect.width),
+    });
   };
   const close = () => {
     box.classList.add("hidden");
@@ -1609,12 +2086,15 @@ function attachSuggestions(prefix) {
     const matches = suggestionMatches(query);
     box.textContent = "";
     items = [];
-    if (!query.trim() || !matches.length) { close(); return; }
+    if (!query.trim()) { close(); return; }
     const first = {
       title: query.trim(),
       url: normalizeUrl(query),
       kind: /\s/.test(query.trim()) || !query.includes(".") ? "Search" : "Go",
     };
+    // Always offer the typed query itself (Search/Go), even with no
+    // matching history or bookmarks — otherwise the sidebar dropdown
+    // never opened and the topbar overlay opened as an empty slab.
     items = [first, ...matches];
     active = 0;
     items.forEach((item, i) => {
@@ -1683,16 +2163,70 @@ attachSuggestions("sidebar");
 attachSuggestions("topbar");
 
 /* Permission banner, zoom chip, download shelf, new tab page. */
+function permissionBannerVisible() {
+  const banner = el("permission-banner");
+  return !!banner && !banner.classList.contains("hidden");
+}
+// The banner shows one prompt at a time: a site permission or an
+// extension install awaiting confirmation. The decision must go to
+// the matching endpoint — an install allow must never land in the
+// permission store, and vice versa.
+function bannerEndpoint() {
+  return state.bannerKind === "extension"
+    ? "/api/extension-install"
+    : "/api/permission";
+}
+/* Measure the topbar strip (permission banner / zoom chip) from the
+   live DOM and post the exact extra height. Called from renderAll on
+   every poll and immediately from the banner dismiss handlers, so the
+   page is never left pushed down after the pill goes away. */
+function updateStripHeight() {
+  if (role !== "topbar") return;
+  const banner = el("permission-banner");
+  const chip = el("zoom-chip");
+  let stripH = 0;
+  if (banner && !banner.classList.contains("hidden")) {
+    const r = banner.getBoundingClientRect();
+    stripH = Math.max(stripH, Math.ceil(r.bottom) + 8 - 46);
+  }
+  if (chip && !chip.classList.contains("hidden")) {
+    const r = chip.getBoundingClientRect();
+    stripH = Math.max(stripH, Math.ceil(r.bottom) + 8 - 46);
+  }
+  stripH = Math.max(0, stripH);
+  if (stripH !== state.stripH) {
+    state.stripH = stripH;
+    state.stripOpen = stripH > 0;
+    post("/api/suggest-expand", { height: stripH });
+  }
+}
+function dismissPermission() {
+  // Dismiss is a deny: fail closed, never silently allow.
+  el("permission-banner")?.classList.add("hidden");
+  post(bannerEndpoint(), { allow: false });
+  state.bannerKind = null;
+  updateStripHeight();
+}
 el("permission-allow")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
-  post("/api/permission", { allow: true });
+  post(bannerEndpoint(), { allow: true });
+  state.bannerKind = null;
+  updateStripHeight();
 });
 el("permission-block")?.addEventListener("click", () => {
   el("permission-banner").classList.add("hidden");
-  post("/api/permission", { allow: false });
+  post(bannerEndpoint(), { allow: false });
+  state.bannerKind = null;
+  updateStripHeight();
 });
+el("permission-dismiss")?.addEventListener("click", dismissPermission);
 el("zoom-chip")?.addEventListener("click", () => post("/api/zoom", { level: 0 }));
-el("download-shelf")?.addEventListener("click", () => openDrawer("downloads"));
+el("download-shelf")?.addEventListener("click", () => {
+  // In the popup role the shelf is the overlay itself: close it first,
+  // then open the downloads drawer underneath.
+  if (role === "popup") post("/api/popup", { kind: "shelf", open: false });
+  openDrawer("downloads");
+});
 if (role === "newtab") {
   el("newtab-search-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1769,7 +2303,39 @@ if (role === "newtab") {
   };
   tickClock();
   setInterval(tickClock, 10000);
-  const renderAll = () => { renderShortcuts(); renderRecent(); };
+  // The 1500ms new-tab poll used to rebuild shortcuts/recent
+  // unconditionally. Rebuild only when the selected items changed —
+  // the same signature-guard pattern as the tab search popup.
+  // newtabSignature must mirror renderShortcuts/renderRecent's
+  // selection, or a needed re-render gets skipped.
+  let lastNewtabSig = "";
+  const newtabSignature = () => {
+    const seenHosts = new Set();
+    const shortcuts = [];
+    for (const item of [...state.bookmarks, ...state.history]) {
+      const host = hostOf(item.url);
+      if (!host || seenHosts.has(host)) continue;
+      seenHosts.add(host);
+      shortcuts.push(`${item.url}|${item.title || ""}`);
+      if (shortcuts.length >= 8) break;
+    }
+    const seenUrls = new Set();
+    const recent = [];
+    for (const item of state.history) {
+      if (!item.url || item.url.includes("role=newtab") || seenUrls.has(item.url)) continue;
+      seenUrls.add(item.url);
+      recent.push(`${item.url}|${item.title || ""}`);
+      if (recent.length >= 5) break;
+    }
+    return JSON.stringify([shortcuts, recent]);
+  };
+  const renderAll = () => {
+    const sig = newtabSignature();
+    if (sig === lastNewtabSig) return;
+    lastNewtabSig = sig;
+    renderShortcuts();
+    renderRecent();
+  };
   setInterval(renderAll, 1500);
   renderAll();
 }
@@ -1777,12 +2343,16 @@ if (role === "newtab") {
 /* Three-dot browser menu: everything in one place. */
 const browserMenu = el("browser-menu");
 function closeBrowserMenu() {
-  if (role === "popup") post("/api/popup", { kind: "menu", open: false });
   if (!browserMenu || browserMenu.classList.contains("hidden")) return;
+  if (role === "popup") post("/api/popup", { kind: "menu", open: false });
   browserMenu.classList.add("hidden");
 }
 function toggleBrowserMenu() {
   if (!browserMenu.classList.contains("hidden")) { closeBrowserMenu(); return; }
+  // Clear any inline position left by the tab context menu.
+  browserMenu.style.left = "";
+  browserMenu.style.top = "";
+  browserMenu.style.right = "";
   const items = [
     ["New tab", "Ctrl+T", () => newTab()],
     ["New private tab", "Ctrl+Shift+N", () => post("/api/shortcut", { action: "private-tab" })],
@@ -1828,21 +2398,114 @@ function toggleBrowserMenu() {
     browserMenu.appendChild(btn);
   }
   browserMenu.classList.remove("hidden");
+  if (role === "popup") {
+    // Size the overlay to the menu's own height: the old fixed 580px
+    // guess was a few px short, so the last row was cut and a
+    // scrollbar appeared. Re-posting the same kind only re-positions
+    // the overlay (no reload), so this corrects itself once.
+    const h = browserMenu.scrollHeight + 2;
+    if (h !== state.menuH) {
+      state.menuH = h;
+      post("/api/popup", { kind: "menu", open: true, height: h });
+    }
+  }
 }
 function openBrowserMenu() {
   if (role === "topbar") {
-    post("/api/popup", { kind: "menu", open: true });
+    post("/api/popup", { kind: "menu", open: true, height: 580 });
   } else {
     toggleBrowserMenu();
   }
 }
+/* Tab context menu (sidebar tabs): Duplicate / Pin / Close / Reopen / Sleep.
+   In the collapsed rail the 44px sidebar view cannot host an in-view
+   menu, so it goes through the core popup overlay like the topbar tabs. */
+function openTabContextMenu(e, tab) {
+  e.preventDefault();
+  if (role === "topbar" || !browserMenu) return;
+  if (document.body.dataset.layout === "collapsed") {
+    // The sidebar view sits below the 46px topbar, so shift the cursor
+    // y into window coordinates; the core clamps the menu in-bounds.
+    post("/api/tabmenu", {
+      tab_id: tab.id,
+      pinned: !!tab.pinned,
+      x: e.clientX,
+      y: e.clientY + 46,
+      open: true,
+    });
+    return;
+  }
+  const items = [
+    ["Duplicate tab", "", () => createTabOptimistic(tab.url, displayTitle(tab))],
+    [tab.pinned ? "Unpin tab" : "Pin tab", "", () => tabAction("pin", { tab_id: tab.id })],
+    ["Close tab", "Ctrl+W", () => closeTab(tab.id)],
+    ["Reopen closed tab", "Ctrl+Shift+T", () => tabAction("reopen")],
+  ];
+  if (!tab.sleeping) {
+    items.push(["Sleep tab", "", () => tabAction("sleep", { tab_id: tab.id })]);
+  }
+  browserMenu.textContent = "";
+  for (const [label, hint, action] of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.setAttribute("role", "menuitem");
+    const text = document.createElement("span");
+    text.textContent = label;
+    btn.appendChild(text);
+    if (hint) {
+      const hintEl = document.createElement("span");
+      hintEl.className = "menu-hint";
+      hintEl.textContent = hint;
+      btn.appendChild(hintEl);
+    }
+    btn.addEventListener("click", () => { closeBrowserMenu(); action(); });
+    browserMenu.appendChild(btn);
+  }
+  // Position at the cursor, clamped inside the viewport.
+  const menuWidth = 230;
+  const menuHeight = items.length * 36 + 10;
+  browserMenu.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8))}px`;
+  browserMenu.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8))}px`;
+  browserMenu.style.right = "auto";
+  browserMenu.classList.remove("hidden");
+}
 el("menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggleBrowserMenu(); });
 el("topbar-menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); openBrowserMenu(); });
 document.addEventListener("click", (e) => {
-  if (!browserMenu.contains(e.target)) closeBrowserMenu();
+  if (browserMenu && !browserMenu.contains(e.target)) closeBrowserMenu();
+  // A click outside the permission banner dismisses it (deny, fail
+  // closed) — the same outside-click rule as the menus.
+  if (permissionBannerVisible() && !el("permission-banner").contains(e.target)) {
+    dismissPermission();
+  }
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeBrowserMenu();
+});
+
+// Delegated tab context menus: attached once to the containers, so a
+// right-click landing during a tab-list re-render still opens the menu
+// instead of the native CEF menu (the old per-element listeners could
+// miss it while renderList rebuilt the buttons).
+el("tab-list")?.addEventListener("contextmenu", (e) => {
+  const node = e.target.closest("[data-tab-id]");
+  if (!node) return;
+  const tab = tabData().tabs.find((t) => t.id === node.dataset.tabId);
+  if (tab) openTabContextMenu(e, tab);
+});
+el("topbar-tabs")?.addEventListener("contextmenu", (e) => {
+  const node = e.target.closest("[data-tab-id]");
+  if (!node) return;
+  const tab = tabData().tabs.find((t) => t.id === node.dataset.tabId);
+  if (!tab) return;
+  e.preventDefault();
+  post("/api/tabmenu", {
+    tab_id: tab.id,
+    pinned: !!tab.pinned,
+    x: e.clientX,
+    y: e.clientY,
+    open: true,
+  });
 });
 
 /* Floating popup overlay: menu + suggestions over the page. */
@@ -1857,11 +2520,17 @@ if (role === "popup" && queryParams.get("panel") === "tabsearch") {
   box.append(input, list);
   document.body.appendChild(box);
   let activeIdx = 0;
-  const allTabs = () => (state.workspaces[0]?.tabs || []);
+  const allTabs = () => tabData().tabs;
+  let lastTabSig = "";
   const renderList = () => {
     const q = input.value.trim().toLowerCase();
     const tabs = allTabs().filter((t) =>
       !q || (t.title || "").toLowerCase().includes(q) || (t.url || "").toLowerCase().includes(q));
+    // Rebuild only when something actually changed — the old 800ms
+    // unconditional re-render could swallow the click that picks a tab.
+    const sig = `${q}|${activeIdx}|${tabs.map((t) => `${t.id}:${t.title}:${t.url}`).join(",")}`;
+    if (sig === lastTabSig && list.children.length) return tabs;
+    lastTabSig = sig;
     activeIdx = Math.min(activeIdx, Math.max(0, tabs.length - 1));
     list.textContent = "";
     tabs.forEach((tab, i) => {
@@ -1888,6 +2557,17 @@ if (role === "popup" && queryParams.get("panel") === "tabsearch") {
       empty.textContent = "No matching tabs.";
       list.appendChild(empty);
     }
+    // Size the overlay to the content (capped at 440; the list scrolls
+    // past that). The box fills the overlay (inset:0), so its
+    // scrollHeight is the view height, not the content height — sum
+    // the rows instead. The old fixed 440 left ~210px of dead space
+    // under a short list.
+    const rowsH = [...list.children].reduce((sum, el) => sum + el.offsetHeight, 0);
+    const h = Math.min(input.offsetHeight + 10 + rowsH + 24 + 2, 440);
+    if (h !== state.tabsearchH) {
+      state.tabsearchH = h;
+      post("/api/popup", { kind: "tabsearch", open: true, height: h });
+    }
     return tabs;
   };
   input.addEventListener("input", () => { activeIdx = 0; renderList(); });
@@ -1906,7 +2586,72 @@ if (role === "popup" && queryParams.get("panel") === "tabsearch") {
   renderList();
   setTimeout(() => input.focus(), 60);
 }
-if (role === "popup") {
+/* Topbar tab context menu: the 46px topbar view cannot host an
+   in-view menu, so this runs in the core popup overlay instead.
+   Same actions as the sidebar tab menu. */
+if (role === "popup" && queryParams.get("panel") === "tabmenu") {
+  const tabId = queryParams.get("tab") || "";
+  const pinned = queryParams.get("pinned") === "1";
+  document.body.dataset.popup = "tabmenu";
+  const box = document.createElement("div");
+  box.className = "tabmenu-box";
+  document.body.appendChild(box);
+  const close = () => post("/api/tabmenu", { tab_id: tabId, open: false });
+  document.addEventListener("mousedown", (e) => {
+    if (!box.contains(e.target)) close();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") close();
+  });
+  let lastSig = "";
+  const renderMenu = () => {
+    const tab = tabData().tabs.find((t) => t.id === tabId);
+    const sig = tab
+      ? `${tab.id}:${tab.pinned}:${tab.sleeping}:${tab.title}:${tab.url}`
+      : "missing";
+    if (sig === lastSig && box.children.length) return;
+    lastSig = sig;
+    box.textContent = "";
+    if (!tab) {
+      const loading = document.createElement("div");
+      loading.className = "browser-menu-item";
+      loading.textContent = "Loading…";
+      box.appendChild(loading);
+      return;
+    }
+    const items = [
+      ["Duplicate tab", "", () => createTabOptimistic(tab.url, displayTitle(tab))],
+      [tab.pinned ? "Unpin tab" : "Pin tab", "", () => tabAction("pin", { tab_id: tab.id })],
+      ["Close tab", "Ctrl+W", () => closeTab(tab.id)],
+      ["Reopen closed tab", "Ctrl+Shift+T", () => tabAction("reopen")],
+    ];
+    if (!tab.sleeping) {
+      items.push(["Sleep tab", "", () => tabAction("sleep", { tab_id: tab.id })]);
+    }
+    for (const [label, shortcut, action] of items) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "browser-menu-item";
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = label;
+      item.appendChild(labelSpan);
+      if (shortcut) {
+        const hint = document.createElement("span");
+        hint.className = "menu-shortcut";
+        hint.textContent = shortcut;
+        item.appendChild(hint);
+      }
+      item.addEventListener("click", () => {
+        action();
+        close();
+      });
+      box.appendChild(item);
+    }
+  };
+  setInterval(renderMenu, 200);
+  renderMenu();
+}
+if (role === "popup" && (queryParams.get("panel") === "menu" || queryParams.get("panel") === "suggest")) {
   const panel = queryParams.get("panel") === "menu" ? "menu" : "suggest";
   document.body.dataset.popup = panel;
   if (panel === "menu") {
@@ -1927,7 +2672,12 @@ if (role === "popup") {
         lastSig = sig;
         const matches = suggestionMatches(query);
         box.textContent = "";
-        if (!query.trim() || !matches.length) return;
+        // No query, or nothing to offer: close the overlay instead of
+        // leaving a large empty dark rectangle over the page.
+        if (!query.trim()) {
+          post("/api/popup", { kind: "suggest", open: false });
+          return;
+        }
         const items = [{
           title: query.trim(),
           url: normalizeUrl(query),
@@ -1958,6 +2708,13 @@ if (role === "popup") {
           });
           box.appendChild(btn);
         });
+        // Size the overlay to the list: the opener's row-height guess
+        // left a dead slab below the rounded box.
+        const h = box.scrollHeight + 2;
+        if (h !== state.suggestH) {
+          state.suggestH = h;
+          post("/api/popup", { kind: "suggest", open: true, height: h });
+        }
       } catch { /* core offline */ }
     };
     setInterval(renderPopupSuggest, 150);
@@ -1966,6 +2723,14 @@ if (role === "popup") {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") post("/api/popup", { kind: panel, open: false });
   });
+}
+if (role === "popup" && queryParams.get("panel") === "shelf") {
+  // Download shelf overlay: the pill fills the overlay (styled by
+  // body[data-popup="shelf"] CSS); syncStats fills its text and sizes
+  // the overlay to the text. Fill immediately — the stats poll can be
+  // up to 2s away and the pill would open empty.
+  document.body.dataset.popup = "shelf";
+  syncStats();
 }
 
 document.querySelectorAll("[data-qa]").forEach((btn) => {

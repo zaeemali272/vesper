@@ -45,7 +45,28 @@ pub(crate) struct Shell {
     pub popup_view: BrowserView,
     pub popup_overlay: Option<OverlayController>,
     pub popup_kind: String,
+    /// Page colour sampled from the screen under the overlay's corner
+    /// just before it opens (`#rrggbb`). The popup page paints its
+    /// background this colour so its rounded corners blend with the
+    /// page beneath — windowed CEF surfaces are opaque, so a
+    /// transparent page background shows Blink's dark canvas instead
+    /// of the page. `None` = sampling failed; keep transparent.
+    pub popup_bg: Option<String>,
+    /// Same, for the drawer overlay (sampled at its top-left corner).
+    pub drawer_bg: Option<String>,
     pub popup_h: i32,
+    /// Cursor position the tab context menu is anchored at (the
+    /// topbar tab menu has no in-view element to position from).
+    pub popup_x: i32,
+    pub popup_y: i32,
+    /// Width posted by the chrome for popups that size themselves
+    /// (address-bar suggestions anchor under the URL form; the
+    /// download shelf sizes to its text). 0 = let layout decide.
+    pub popup_w: i32,
+    /// Height the drawer view measured for its content (0 = the
+    /// 500px default). The drawer sizes to its panel instead of
+    /// always opening at full height with dead space below.
+    pub drawer_h: i32,
     /// Invisible 5px edge overlays that catch hover when auto-hide has
     /// hidden the sidebar/topbar completely (0px — no squished strip).
     pub hover_sidebar_overlay: Option<OverlayController>,
@@ -68,6 +89,11 @@ pub(crate) struct Shell {
     /// One isolated profile (cookies/storage/cache) per workspace.
     pub contexts: HashMap<String, RequestContext>,
     pub zoom: HashMap<String, f64>,
+    /// Browsers queued for closing by `destroy_tab`, drained only after
+    /// the shell lock is released (`commands::drain_pending_close`):
+    /// `close_browser` can fire callbacks that re-enter the shell, which
+    /// deadlocked Ctrl+W when called with the lock held.
+    pub pending_close: Vec<cef::BrowserHost>,
     // Layout inputs, kept separate so transient states (drawer, focus
     // reveal, PiP, fullscreen) never overwrite the persisted choices.
     pub layout: String,
@@ -75,6 +101,12 @@ pub(crate) struct Shell {
     pub hover_sidebar: bool,
     pub hover_topbar: bool,
     pub drawer_open: bool,
+    /// Whether the drawer overlay is currently shown. Guards the
+    /// page-colour sampling in `set_drawer_visible` to the closed→open
+    /// transition: re-positioning an already-open drawer (e.g. when
+    /// the drawer page posts its measured height) must not re-sample,
+    /// or it would read the drawer itself and paint the corners dark.
+    pub drawer_visible: bool,
     /// Transient reveal of an auto-hidden bar (Ctrl+L / find). Cleared on
     /// hover-out or navigation; never writes back to `auto_hide`.
     pub reveal: bool,
@@ -195,9 +227,21 @@ impl Shell {
         if bv.is_some() {
             return bv;
         }
-        // Fall back to the global context if CEF refuses the custom
-        // workspace RequestContext under RuntimeStyle::ALLOY so a tab
-        // never fails to materialize.
+        // CEF refused the custom context: never silently de-isolate a
+        // tab. A private tab fails closed — its cookies/state must never
+        // land in the shared profile. A workspace tab keeps the old
+        // global-context fallback (freshly created contexts are refused
+        // under RuntimeStyle::ALLOY), but now logs loudly so a broken
+        // workspace profile is visible instead of silent.
+        if tab_id.starts_with("privtab") {
+            eprintln!(
+                "[vesper] private tab {tab_id}: custom context refused, failing closed (no fallback to shared profile)"
+            );
+            return None;
+        }
+        eprintln!(
+            "[vesper] workspace {workspace_id}: custom RequestContext refused, tab {tab_id} falling back to the GLOBAL profile (workspace isolation lost for this tab)"
+        );
         let mut fallback_client = VesperClient::new(tab_id.to_string(), workspace_id.to_string());
         let mut fallback_delegate = ContentDelegate::new();
         browser_view_create(
@@ -325,6 +369,16 @@ impl Shell {
                 host.set_zoom_level(level);
             }
         }
+
+        // The zoom chip shows the tab being viewed: keep the shared
+        // percent in sync on every switch, not only on zoom changes.
+        if let Some(first) = self.shown.first() {
+            let level = self.zoom.get(first).copied().unwrap_or(0.0);
+            crate::ipc::ZOOM_PERCENT.store(
+                (100.0 * 1.2f64.powf(level)).round() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
     }
 
     /// Destroy a tab's view for real (close browser + drop the view).
@@ -355,27 +409,14 @@ impl Shell {
         host
     }
 
+    /// Destroy a tab's view for real: take the browser out under the
+    /// lock and queue it for closing after the lock is released
+    /// (`commands::drain_pending_close`). Closing here used to call
+    /// `host.close_browser(1)` while the SHELL mutex was held — the
+    /// exact deadlock `DestroyTabTask` exists to avoid.
     pub fn destroy_tab(&mut self, tab_id: &str) {
-        self.zoom.remove(tab_id);
-        if let Some((a, b)) = &self.split
-            && (a == tab_id || b == tab_id)
-        {
-            self.split = None;
-        }
-        self.shown.retain(|id| id != tab_id);
-        if let Some(tab) = self.tabs.get(tab_id)
-            && tab.attached
-        {
-            let mut view: View = (&tab.view).into();
-            self.content_panel.remove_child_view(Some(&mut view));
-        }
-        if let Some(tab) = self.tabs.remove(tab_id)
-            && let Some(host) = tab.view.browser().and_then(|b| b.host())
-        {
-            host.close_browser(1);
-        }
-        if self.active_tab.as_deref() == Some(tab_id) {
-            self.active_tab = None;
+        if let Some(host) = self.take_tab_browser(tab_id) {
+            self.pending_close.push(host);
         }
     }
 

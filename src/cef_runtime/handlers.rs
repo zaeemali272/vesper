@@ -30,7 +30,7 @@ use cef::{
 use directories::UserDirs;
 
 use crate::ipc::{
-    ADBLOCK_ENABLED, BLOCKED_COUNT, DOWNLOADS, DownloadEntry, FIND_RESULT, HTTPS_ONLY_ENABLED,
+    ADBLOCK_ENABLED, BLOCKED_COUNT, DOWNLOADS, DownloadEntry, FIND_RESULTS, HTTPS_ONLY_ENABLED,
     LiveEvent, PENDING_PERMISSION, STRIP_PARAMS_ENABLED, permission_decision, send_live_event,
     shared_privacy, site_allowlisted,
 };
@@ -71,7 +71,7 @@ wrap_client! {
             Some(VesperFocusHandler::new(self.tab_id.clone()))
         }
         fn find_handler(&self) -> Option<FindHandler> {
-            Some(VesperFindHandler::new())
+            Some(VesperFindHandler::new(self.tab_id.clone()))
         }
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(VesperPermissionHandler::new())
@@ -318,17 +318,25 @@ wrap_request_handler! {
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             request: Option<&mut Request>,
-            _user_gesture: ::std::os::raw::c_int,
+            user_gesture: ::std::os::raw::c_int,
             _is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             // vesper://install-extension/<id> from the Web Store banner:
             // install into Vesper itself, never hand off to Chromium.
+            // This is a privileged action: a bare navigation (redirect,
+            // iframe, deceptive link) must never install anything
+            // silently. Require a real user gesture, a well-formed
+            // Web Store id, and an explicit confirmation in the chrome
+            // UI (see `ipc::request_extension_install`) before
+            // anything is downloaded.
             if let Some(req) = request {
                 let url = CefString::from(&req.url()).to_string();
                 if let Some(id) = url.strip_prefix("vesper://install-extension/") {
                     let id = id.trim_matches('/').to_string();
-                    if id.len() == 32 {
-                        send_live_event(LiveEvent::InstallExtension(id));
+                    if user_gesture != 0
+                        && crate::extensions::is_valid_extension_id(&id)
+                    {
+                        crate::ipc::request_extension_install(id);
                     }
                     return 1;
                 }
@@ -555,6 +563,7 @@ wrap_load_handler! {
                     .replace('<', "&lt;")
                     .replace('>', "&gt;")
                     .replace('"', "&quot;")
+                    .replace('\'', "&#39;")
             };
             let (title, hint) = match code {
                 -105 | -106 => (
@@ -612,7 +621,9 @@ wrap_focus_handler! {
 // ---------------------------------------------------------------- find
 
 wrap_find_handler! {
-    struct VesperFindHandler {}
+    struct VesperFindHandler {
+        tab_id: String,
+    }
 
     impl FindHandler {
         fn on_find_result(
@@ -624,8 +635,10 @@ wrap_find_handler! {
             active_match_ordinal: ::std::os::raw::c_int,
             _final_update: ::std::os::raw::c_int,
         ) {
-            if let Ok(mut result) = FIND_RESULT.lock() {
-                *result = (count, active_match_ordinal);
+            // Per-tab results: the chrome shows the counts for the tab
+            // being viewed, not whichever tab searched last.
+            if let Ok(mut results) = FIND_RESULTS.lock() {
+                results.insert(self.tab_id.clone(), (count, active_match_ordinal));
             }
         }
     }
@@ -641,11 +654,113 @@ pub(crate) enum PendingCallback {
 // SAFETY: only touched on the CEF UI thread via command tasks.
 unsafe impl Send for PendingCallback {}
 
-pub(crate) static PENDING_CALLBACK: std::sync::Mutex<Option<PendingCallback>> =
-    std::sync::Mutex::new(None);
+/// A prompt queue for site permissions: the chrome shows one banner at a
+/// time, but a second prompt arriving while one is pending must wait its
+/// turn instead of silently denying the first (the old single-slot
+/// behaviour). The queue is generic over the payload so the discipline
+/// (offer / advance / cap) is unit-testable without a CEF callback.
+pub(crate) const MAX_QUEUED_PROMPTS: usize = 8;
 
-fn permission_label(bits: u32) -> String {
-    // cef_media_access_permission_types_t / cef_permission_request_types_t
+pub(crate) enum OfferOutcome {
+    /// Shown immediately (the banner slot was free).
+    Installed,
+    /// Waiting behind the current prompt.
+    Queued,
+    /// Queue full: the caller must deny the prompt right away.
+    Denied,
+}
+
+pub(crate) struct PromptQueue<T> {
+    current: Option<(String, String, T)>,
+    queued: std::collections::VecDeque<(String, String, T)>,
+}
+
+impl<T> PromptQueue<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            current: None,
+            queued: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Offer a prompt. Returns the outcome plus the payload back only
+    /// when it was denied (queue full) so the caller can deny it.
+    pub(crate) fn offer(
+        &mut self,
+        origin: String,
+        label: String,
+        payload: T,
+    ) -> (OfferOutcome, Option<T>) {
+        if self.current.is_none() {
+            self.current = Some((origin, label, payload));
+            (OfferOutcome::Installed, None)
+        } else if self.queued.len() < MAX_QUEUED_PROMPTS {
+            self.queued.push_back((origin, label, payload));
+            (OfferOutcome::Queued, None)
+        } else {
+            (OfferOutcome::Denied, Some(payload))
+        }
+    }
+
+    /// Resolve the current prompt and advance the next queued one into
+    /// the banner slot. Returns the resolved prompt's payload, if any.
+    pub(crate) fn resolve_current(&mut self) -> Option<T> {
+        let (_, _, payload) = self.current.take()?;
+        self.current = self.queued.pop_front();
+        Some(payload)
+    }
+
+    pub(crate) fn current(&self) -> Option<(&str, &str)> {
+        self.current
+            .as_ref()
+            .map(|(origin, label, _)| (origin.as_str(), label.as_str()))
+    }
+}
+
+pub(crate) static PERMISSION_QUEUE: std::sync::Mutex<PromptQueue<PendingCallback>> =
+    std::sync::Mutex::new(PromptQueue::new());
+
+fn deny_callback(callback: PendingCallback) {
+    match callback {
+        PendingCallback::Media(cb, _) => cb.cont(0),
+        PendingCallback::Prompt(cb) => cb.cont(PermissionRequestResult::DENY),
+    }
+}
+
+/// Offer a new prompt to the queue: shown at once if the banner slot is
+/// free, queued behind the current prompt otherwise, denied right away
+/// if the queue is full (fail closed, never strand a callback).
+fn install_permission_prompt(origin: String, label: String, callback: PendingCallback) {
+    let Ok(mut queue) = PERMISSION_QUEUE.lock() else {
+        // Lock poisoned: fail closed rather than strand the request.
+        deny_callback(callback);
+        return;
+    };
+    let (outcome, denied) = queue.offer(origin.clone(), label.clone(), callback);
+    match outcome {
+        OfferOutcome::Installed => {
+            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
+                *pending = Some((origin, label));
+            }
+        }
+        OfferOutcome::Queued => {}
+        OfferOutcome::Denied => {
+            // The offer handed the callback back; deny it now instead of
+            // dropping it unanswered (the requester must never hang).
+            if let Some(callback) = denied {
+                deny_callback(callback);
+            }
+        }
+    }
+}
+
+/// Label for a media-access request (cef_media_access_permission_types_t):
+/// DEVICE_AUDIO_CAPTURE = 1<<0, DEVICE_VIDEO_CAPTURE = 1<<1,
+/// DESKTOP_AUDIO_CAPTURE = 1<<2, DESKTOP_VIDEO_CAPTURE = 1<<3. The old
+/// code read these bits through the generic-permission table, so a
+/// camera request was labelled "pan/tilt/zoom" and a desktop-capture
+/// request "location".
+fn media_permission_label(bits: u32) -> String {
     let mut parts = Vec::new();
     if bits & (1 << 0) != 0 {
         parts.push("microphone");
@@ -654,22 +769,63 @@ fn permission_label(bits: u32) -> String {
         parts.push("camera");
     }
     if bits & (1 << 2) != 0 {
-        parts.push("pan/tilt/zoom");
+        parts.push("desktop audio");
     }
     if bits & (1 << 3) != 0 {
-        parts.push("location");
-    }
-    if bits & (1 << 4) != 0 {
-        parts.push("notifications");
-    }
-    if bits & (1 << 5) != 0 {
-        parts.push("midi");
-    }
-    if bits & (1 << 6) != 0 {
-        parts.push("clipboard");
+        parts.push("desktop video");
     }
     if parts.is_empty() {
-        "a device permission".to_string()
+        "device access".to_string()
+    } else {
+        parts.join(" and ")
+    }
+}
+
+/// Label for a generic permission prompt (cef_permission_request_types_t,
+/// vendored in the cef-dll-sys headers). Labels are noun phrases that read
+/// naturally after "your" in the banner ("wants to use your location").
+/// The old code only decoded bits 0-6 of this table, so a geolocation
+/// prompt (bit 8) fell through to the nonsense "a device permission".
+fn permission_prompt_label(bits: u32) -> String {
+    const LABELS: &[(u32, &str)] = &[
+        (0, "augmented reality"),
+        (1, "camera pan/tilt/zoom"),
+        (2, "camera"),
+        (3, "captured surface control"),
+        (4, "clipboard"),
+        (5, "top-level storage access"),
+        (6, "disk quota"),
+        (7, "local fonts"),
+        (8, "location"),
+        (9, "hand tracking"),
+        (10, "identity provider"),
+        (11, "idle detection"),
+        (12, "microphone"),
+        (13, "MIDI"),
+        (14, "multiple downloads"),
+        (15, "notifications"),
+        (16, "keyboard lock"),
+        (17, "pointer lock"),
+        (18, "protected media identifier"),
+        (19, "protocol handler registration"),
+        (20, "storage access"),
+        (21, "virtual reality"),
+        (22, "web app installation"),
+        (23, "window management"),
+        (24, "file system access"),
+        (25, "local network access"),
+        (26, "local network"),
+        (27, "loopback network"),
+        (28, "sensors"),
+        (29, "ambient login"),
+    ];
+    let parts: Vec<&str> = LABELS
+        .iter()
+        .filter(|(bit, _)| bits & (1 << bit) != 0)
+        .map(|(_, label)| *label)
+        .collect();
+    if parts.is_empty() {
+        "device access".to_string()
     } else {
         parts.join(" and ")
     }
@@ -689,17 +845,16 @@ wrap_permission_handler! {
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else { return 0 };
             let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
-            let label = permission_label(requested_permissions);
+            let label = media_permission_label(requested_permissions);
             if let Some(allow) = permission_decision(&origin, &label) {
                 callback.cont(if allow { requested_permissions } else { 0 });
                 return 1;
             }
-            if let Ok(mut slot) = PENDING_CALLBACK.lock() {
-                *slot = Some(PendingCallback::Media(callback.clone(), requested_permissions));
-            }
-            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
-                *pending = Some((origin, label));
-            }
+            install_permission_prompt(
+                origin,
+                label,
+                PendingCallback::Media(callback.clone(), requested_permissions),
+            );
             1
         }
 
@@ -713,7 +868,7 @@ wrap_permission_handler! {
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else { return 0 };
             let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
-            let label = permission_label(requested_permissions);
+            let label = permission_prompt_label(requested_permissions);
             if let Some(allow) = permission_decision(&origin, &label) {
                 callback.cont(if allow {
                     PermissionRequestResult::ACCEPT
@@ -722,24 +877,26 @@ wrap_permission_handler! {
                 });
                 return 1;
             }
-            if let Ok(mut slot) = PENDING_CALLBACK.lock() {
-                *slot = Some(PendingCallback::Prompt(callback.clone()));
-            }
-            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
-                *pending = Some((origin, label));
-            }
+            install_permission_prompt(origin, label, PendingCallback::Prompt(callback.clone()));
             1
         }
     }
 }
 
-/// Resolve the pending permission prompt from the chrome UI decision.
+/// Resolve the pending permission prompt from the chrome UI decision,
+/// then advance the next queued prompt (if any) into the banner slot.
 pub(crate) fn resolve_permission(allow: bool) {
-    let callback = PENDING_CALLBACK
+    let (resolved, next) = PERMISSION_QUEUE
         .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    match callback {
+        .map(|mut queue| {
+            let resolved = queue.resolve_current();
+            let next = queue
+                .current()
+                .map(|(origin, label)| (origin.to_string(), label.to_string()));
+            (resolved, next)
+        })
+        .unwrap_or((None, None));
+    match resolved {
         Some(PendingCallback::Media(cb, bits)) => {
             cb.cont(if allow { bits } else { 0 });
         }
@@ -751,6 +908,12 @@ pub(crate) fn resolve_permission(allow: bool) {
             });
         }
         None => {}
+    }
+    // Show the next queued prompt in the banner, or clear it when the
+    // queue is empty. (/api/permission already took the resolved
+    // prompt's (origin, label) for the remembered decision.)
+    if let Ok(mut pending) = PENDING_PERMISSION.lock() {
+        *pending = next;
     }
 }
 
@@ -860,7 +1023,10 @@ wrap_download_handler! {
                 &CefString::from(&item.suggested_file_name()).to_string(),
             );
             let pct = item.percent_complete();
-            let complete = item.is_complete() != 0;
+            // Percent 100 means every byte arrived even if CEF never
+            // fires a final completion update; without this the shelf
+            // sat at "Downloading … · 100%" forever.
+            let complete = item.is_complete() != 0 || pct >= 100;
             if let Ok(mut list) = DOWNLOADS.lock() {
                 if let Some(existing) = list
                     .iter_mut()
@@ -928,7 +1094,7 @@ wrap_keyboard_handler! {
                 // Ctrl+T new tab, Ctrl+Shift+T reopen closed
                 return shortcut(if shift { "reopen-tab" } else { "new-tab" });
             }
-            if ctrl && key == 0x57 {
+            if ctrl && key == 0x57 && !shift {
                 return shortcut("close-tab"); // Ctrl+W
             }
             if ctrl && key == 0x09 {
@@ -961,8 +1127,13 @@ wrap_keyboard_handler! {
             if ctrl && key == 0x22 {
                 return shortcut("cycle-next"); // Ctrl+PgDn
             }
-            if (ctrl && (key == 0x45 || key == 0x4B)) || (alt && key == 0x44) {
-                with_shell(commands::focus_search_bar); // Ctrl+E/K, Alt+D
+            if ctrl && (key == 0x45 || key == 0x4B) {
+                with_shell(|s| commands::focus_search_bar(s, true)); // Ctrl+E/K
+                return 1;
+            }
+            if alt && key == 0x44 {
+                // Alt+D: caret at the end, nothing selected.
+                with_shell(|s| commands::focus_search_bar(s, false));
                 return 1;
             }
             if ctrl && key == 0x47 {
@@ -1062,7 +1233,8 @@ wrap_keyboard_handler! {
                 return 1;
             }
             if ctrl && key == 0x4C && !shift {
-                with_shell(commands::focus_search_bar);
+                // Ctrl+L: focus the address bar with everything selected.
+                with_shell(|s| commands::focus_search_bar(s, true));
                 return 1;
             }
             0
@@ -1331,5 +1503,71 @@ wrap_context_menu_handler! {
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_queue_installs_first_queues_rest_and_advances() {
+        let mut queue: PromptQueue<u32> = PromptQueue::new();
+        let (outcome, denied) = queue.offer("https://a.example".into(), "camera".into(), 1);
+        assert!(matches!(outcome, OfferOutcome::Installed));
+        assert!(denied.is_none());
+        let (outcome, denied) = queue.offer("https://b.example".into(), "microphone".into(), 2);
+        assert!(matches!(outcome, OfferOutcome::Queued));
+        assert!(denied.is_none());
+        assert_eq!(queue.current(), Some(("https://a.example", "camera")));
+        assert_eq!(queue.resolve_current(), Some(1));
+        assert_eq!(queue.current(), Some(("https://b.example", "microphone")));
+        assert_eq!(queue.resolve_current(), Some(2));
+        assert_eq!(queue.current(), None);
+        assert_eq!(queue.resolve_current(), None);
+    }
+
+    #[test]
+    fn prompt_queue_denies_when_full() {
+        let mut queue: PromptQueue<u32> = PromptQueue::new();
+        let (outcome, _) = queue.offer("https://a.example".into(), "camera".into(), 0);
+        assert!(matches!(outcome, OfferOutcome::Installed));
+        for i in 1..=MAX_QUEUED_PROMPTS {
+            let (outcome, denied) =
+                queue.offer(format!("https://{i}.example"), "camera".into(), i as u32);
+            assert!(matches!(outcome, OfferOutcome::Queued));
+            assert!(denied.is_none());
+        }
+        let (outcome, denied) = queue.offer("https://overflow.example".into(), "camera".into(), 99);
+        assert!(matches!(outcome, OfferOutcome::Denied));
+        assert_eq!(denied, Some(99));
+    }
+
+    #[test]
+    fn media_label_uses_media_access_bits() {
+        // cef_media_access_permission_types_t: audio=1<<0, video=1<<1,
+        // desktop audio=1<<2, desktop video=1<<3. The old shared table
+        // mislabelled a camera request as "pan/tilt/zoom".
+        assert_eq!(media_permission_label(1), "microphone");
+        assert_eq!(media_permission_label(2), "camera");
+        assert_eq!(media_permission_label(3), "microphone and camera");
+        assert_eq!(media_permission_label(8), "desktop video");
+        assert_eq!(media_permission_label(0), "device access");
+    }
+
+    #[test]
+    fn prompt_label_decodes_generic_bits() {
+        // cef_permission_request_types_t: geolocation is bit 8, camera
+        // stream bit 2, notifications bit 15. The old table only read
+        // bits 0-6, so geolocation fell through to "a device permission".
+        assert_eq!(permission_prompt_label(1 << 8), "location");
+        assert_eq!(permission_prompt_label(1 << 2), "camera");
+        assert_eq!(permission_prompt_label(1 << 15), "notifications");
+        assert_eq!(
+            permission_prompt_label((1 << 12) | (1 << 2)),
+            "camera and microphone"
+        );
+        assert_eq!(permission_prompt_label(1 << 1), "camera pan/tilt/zoom");
+        assert_eq!(permission_prompt_label(0), "device access");
     }
 }

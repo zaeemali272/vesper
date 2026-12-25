@@ -48,8 +48,8 @@ button { font: inherit; }
 ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-button { display: none; }
-::-webkit-scrollbar-thumb { background: rgba(154, 165, 160, 0.55); border-radius: 999px; border: 1px solid transparent; background-clip: padding-box; }
-::-webkit-scrollbar-thumb:hover { background: rgba(154, 165, 160, 0.55); }
+::-webkit-scrollbar-thumb { background: rgba(154, 165, 160, 0.55); border-radius: 999px; border: 0; }
+::-webkit-scrollbar-thumb:hover { background: rgba(154, 165, 160, 0.75); }
 
 :focus { outline: none; }
 :focus-visible {
@@ -258,6 +258,7 @@ body[data-layout="collapsed"] .essential-tile .tile-label { display: none; }
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-width: thin;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -490,6 +491,7 @@ body[data-layout="collapsed"] .sidebar-footer .core-status { display: none; }
 }
 .topbar-tab:hover { background: var(--surface-hover); color: var(--text); }
 .topbar-tab.active { background: var(--accent-tint); color: var(--text); }
+.topbar-tab.sleeping { opacity: 0.55; }
 .topbar-tab.in-split { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .topbar-tab .tab-title { max-width: 130px; }
 .topbar-tab .tab-close { opacity: 0; }
@@ -530,9 +532,13 @@ body[data-role="drawer"] .drawer {
   gap: 2px;
   padding: 6px 6px 0;
   flex-shrink: 0;
+  /* Seven tabs don't fit in 340px on one row: wrap instead of
+     truncating the last tab's label mid-word. */
+  flex-wrap: wrap;
 }
 .drawer-tab {
-  flex: 1;
+  flex: none;
+  white-space: nowrap;
   background: transparent;
   color: var(--muted);
   border: 1px solid transparent;
@@ -551,6 +557,7 @@ body[data-role="drawer"] .drawer {
   gap: 8px;
   padding: 10px 11px 11px;
   overflow-y: auto;
+  scrollbar-width: thin;
   min-height: 0;
 }
 
@@ -869,6 +876,7 @@ body[data-role="drawer"] .drawer {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-width: thin;
   background: var(--bg);
 }
 .settings-page-inner {
@@ -1081,6 +1089,19 @@ body[data-role="corner"] { background: transparent !important; }
 .ext-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ext-desc { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ext-empty { font-size: 12.5px; color: var(--muted); padding: 6px 2px; }
+.ext-perms { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ext-perms-optional { opacity: 0.8; }
+
+/* Site permissions manager */
+.perm-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.perm-item { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); flex-wrap: wrap; }
+.perm-meta { flex: 1 1 160px; min-width: 160px; }
+.perm-origin { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.perm-label { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.perm-badge { font-size: 11.5px; font-weight: 600; padding: 3px 8px; border-radius: 999px; white-space: nowrap; }
+.perm-allow { background: var(--accent-tint); color: var(--accent); }
+.perm-block { background: var(--surface-hover); color: var(--muted); }
+.perm-expiry { width: 96px; flex: none; }
 
 .settings-search { width: 100%; margin: 4px 0 18px; }
 .settings-search, .ext-install-row .url-input {
@@ -1101,6 +1122,7 @@ body[data-role="corner"] { background: transparent !important; }
   border-radius: 14px; padding: 5px; z-index: 60;
   box-shadow: 0 14px 36px rgba(0,0,0,0.38);
   display: flex; flex-direction: column; gap: 1px;
+  max-height: min(420px, 60vh); overflow-y: auto;
 }
 .suggest-box.hidden { display: none; }
 .suggest-item {
@@ -1123,6 +1145,16 @@ body[data-role="corner"] { background: transparent !important; }
   box-shadow: 0 14px 36px rgba(0,0,0,0.38); max-width: 92vw;
 }
 .permission-banner.hidden { display: none; }
+/* Vertical layout has no topbar strip, so the banner shows in the
+   248px sidebar view: full-width, wrapped, never clipped at the
+   content boundary. */
+body[data-role="sidebar"][data-layout="vertical"] .permission-banner {
+  left: 8px; right: 8px; transform: none; top: 54px;
+  flex-wrap: wrap; max-width: none;
+}
+body[data-role="sidebar"][data-layout="vertical"] .permission-banner .permission-text {
+  flex: 1 1 100%;
+}
 .download-shelf {
   position: fixed; right: 14px; bottom: 14px; z-index: 90;
   background: var(--surface); border: 1px solid var(--border); color: var(--text);
@@ -1183,6 +1215,18 @@ body[data-role="popup"] #sidebar, body[data-role="popup"] #topbar,
 body[data-role="popup"] #drawer, body[data-role="popup"] #settings-page,
 body[data-role="popup"] #newtab-page { display: none !important; }
 body[data-role="popup"] .app { background: transparent; }
+/* The popup overlay shows exactly one surface: the shelf, chip and
+   banner never render inside it (the shelf used to cover tab-menu
+   rows and render twice). The shelf panel fills the overlay instead. */
+body[data-role="popup"] #download-shelf,
+body[data-role="popup"] #zoom-chip,
+body[data-role="popup"] #permission-banner { display: none !important; }
+body[data-role="popup"][data-popup="shelf"] #download-shelf {
+  display: flex !important;
+  position: fixed; inset: 0; right: auto; bottom: auto;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  align-items: center; max-width: 560px;
+}
 body[data-role="popup"] .browser-menu {
   position: fixed; top: 0; left: 0; right: 0; width: auto; box-sizing: border-box;
   max-height: 100vh; overflow-y: auto;
@@ -1226,11 +1270,34 @@ input { outline: none; }
   position: fixed; inset: 0; box-sizing: border-box;
   background: var(--surface); border: 1px solid var(--border-strong, var(--border));
   border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  overflow: hidden;
 }
 .tabsearch-box input {
   background: var(--bg); color: var(--text); border: 1px solid var(--border);
   border-radius: 10px; padding: 10px 12px; font: inherit; outline: none;
 }
+
+/* Topbar tab context menu (core popup overlay, exact size) */
+.tabmenu-box {
+  position: fixed; inset: 0; box-sizing: border-box;
+  background: var(--surface); border: 1px solid var(--border-strong, var(--border));
+  border-radius: 16px; padding: 5px; display: flex; flex-direction: column; gap: 1px;
+  overflow: hidden;
+}
+.tabmenu-box button {
+  display: flex; justify-content: space-between; align-items: center;
+  background: none; border: 0; border-radius: 8px; padding: 8px 10px;
+  color: var(--text); font: inherit; font-size: 13px; cursor: pointer; text-align: left;
+  width: 100%;
+}
+.tabmenu-box button:hover { background: var(--surface-hover); }
+/* The "Loading…" placeholder in the tab menu is a plain div with the
+   browser-menu-item class, which has no CSS of its own — unstyled it
+   rendered as raw text. */
+.tabmenu-box .browser-menu-item {
+  padding: 8px 10px; font-size: 13px; color: var(--muted);
+}
+.menu-shortcut { color: var(--muted); font-size: 11px; }
 .tabsearch-list { overflow-y: auto; display: flex; flex-direction: column; }
 .tabsearch-item {
   display: flex; align-items: center; gap: 12px; padding: 9px 12px;

@@ -48,7 +48,7 @@ impl Default for InitialState {
     fn default() -> Self {
         Self {
             active_tab: None,
-            layout: "vertical".into(),
+            layout: "collapsed".into(),
             auto_hide: "none".into(),
             split: None,
             data_dir: std::env::temp_dir().join("vesper-data"),
@@ -139,7 +139,13 @@ wrap_window_delegate! {
                 popup_view: self.overlay_panels.1.clone(),
                 popup_overlay,
                 popup_kind: String::new(),
+                popup_bg: None,
+                drawer_bg: None,
                 popup_h: 0,
+                popup_x: 0,
+                popup_y: 0,
+                popup_w: 0,
+                drawer_h: 0,
                 hover_sidebar_overlay,
                 hover_topbar_overlay,
                 corner_buttons,
@@ -154,11 +160,13 @@ wrap_window_delegate! {
                     .map(|((a, _, _), (b, _, _))| (a.clone(), b.clone())),
                 contexts: Default::default(),
                 zoom: Default::default(),
+                pending_close: Vec::new(),
                 layout: self.initial.layout.clone(),
                 auto_hide: self.initial.auto_hide.clone(),
                 hover_sidebar: false,
                 hover_topbar: false,
                 drawer_open: false,
+                drawer_visible: false,
                 reveal: false,
                 suggest_h: 0,
                 pip: false,
@@ -193,6 +201,9 @@ wrap_window_delegate! {
             shell.show_tabs();
             apply_layout(&mut shell);
             shell::install(shell);
+            // Startup tab materialisation can queue a close (workspace
+            // move); drain it now the shell lock is released.
+            commands::drain_pending_close();
 
             window.set_title(Some(&CefString::from("Vesper")));
             window.show();
@@ -401,6 +412,11 @@ wrap_browser_process_handler! {
                         // browser_view_create to return None inside
                         // on_context_initialized. Fall back to the global
                         // context so the restored tab is never blank.
+                        // Loud on purpose: the restored tab is running
+                        // outside its workspace profile.
+                        eprintln!(
+                            "[vesper] workspace {workspace_id}: custom RequestContext refused at startup, restored tab {tab_id} falling back to the GLOBAL profile"
+                        );
                         initial_context = None;
                         let mut fallback_client =
                             VesperClient::new(tab_id.clone(), workspace_id.clone());
@@ -417,6 +433,21 @@ wrap_browser_process_handler! {
                 },
             );
 
+            // Which chrome views failed to create, for the else branch
+            // below: one failed view used to abort the whole window
+            // silently. Borrowed here, before the if-let moves them.
+            let missing_views: Vec<&str> = [
+                ("topbar", topbar_view.is_none()),
+                ("chrome", chrome_view.is_none()),
+                ("drawer", drawer_view.is_none()),
+                ("popup", popup_view.is_none()),
+                ("hover_sidebar", hover_sidebar_view.is_none()),
+                ("hover_topbar", hover_topbar_view.is_none()),
+            ]
+            .iter()
+            .filter(|(_, missing)| *missing)
+            .map(|(name, _)| *name)
+            .collect();
             if let (
                 Some(topbar_view),
                 Some(chrome_view),
@@ -442,6 +473,11 @@ wrap_browser_process_handler! {
                     self.initial.clone(),
                 );
                 let _ = window_create_top_level(Some(&mut delegate));
+            } else {
+                eprintln!(
+                    "[vesper] window creation aborted: missing chrome views: {}",
+                    missing_views.join(", ")
+                );
             }
         }
     }
