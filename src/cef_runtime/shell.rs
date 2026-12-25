@@ -46,6 +46,10 @@ pub(crate) struct Shell {
     pub popup_overlay: Option<OverlayController>,
     pub popup_kind: String,
     pub popup_h: i32,
+    /// Cursor position the tab context menu is anchored at (the
+    /// topbar tab menu has no in-view element to position from).
+    pub popup_x: i32,
+    pub popup_y: i32,
     /// Invisible 5px edge overlays that catch hover when auto-hide has
     /// hidden the sidebar/topbar completely (0px — no squished strip).
     pub hover_sidebar_overlay: Option<OverlayController>,
@@ -341,6 +345,16 @@ impl Shell {
             {
                 host.set_zoom_level(level);
             }
+        }
+
+        // The zoom chip shows the tab being viewed: keep the shared
+        // percent in sync on every switch, not only on zoom changes.
+        if let Some(first) = self.shown.first() {
+            let level = self.zoom.get(first).copied().unwrap_or(0.0);
+            crate::ipc::ZOOM_PERCENT.store(
+                (100.0 * 1.2f64.powf(level)).round() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 

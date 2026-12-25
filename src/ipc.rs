@@ -36,8 +36,12 @@ pub static LOADING_TABS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Per-site adblock allowlist (hosts), mirrored from persisted state so
 /// the CEF IO thread can check it without touching core state.
 pub static ADBLOCK_ALLOWLIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// (count, active ordinal) from the CEF find handler.
-pub static FIND_RESULT: Mutex<(i32, i32)> = Mutex::new((0, 0));
+/// Find-in-page results per tab: tab_id -> (match count, active
+/// ordinal). Find state is per-browser in CEF, so keeping the counts
+/// per tab here means the chrome shows the right "3/12" for the tab
+/// being viewed instead of the last tab that searched.
+pub static FIND_RESULTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, (i32, i32)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 /// Active tab zoom percent (100 = normal).
 pub static ZOOM_PERCENT: AtomicUsize = AtomicUsize::new(100);
 /// Pending site permission prompt: (origin, human label).
@@ -46,18 +50,78 @@ pub static PENDING_PERMISSION: Mutex<Option<(String, String)>> = Mutex::new(None
 /// requested via a `vesper://install-extension/<id>` navigation.
 /// Nothing is downloaded until the user allows it in the chrome UI.
 pub static PENDING_EXTENSION_INSTALL: Mutex<Option<String>> = Mutex::new(None);
-/// Remembered site permission decisions: "origin|label" -> allow.
-pub static PERMISSION_DECISIONS: Mutex<std::collections::BTreeMap<String, bool>> =
+/// A remembered site permission decision: "origin|label" -> decision.
+/// `expires_at` is a Unix timestamp after which the decision stops
+/// applying and the site is asked again; `None` means "until revoked".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionDecision {
+    pub allow: bool,
+    /// Unix seconds the decision was granted.
+    #[serde(default)]
+    pub granted_at: u64,
+    /// Unix seconds after which the decision expires, if any.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+/// Remembered site permission decisions: "origin|label" -> decision.
+pub static PERMISSION_DECISIONS: Mutex<std::collections::BTreeMap<String, PermissionDecision>> =
     Mutex::new(std::collections::BTreeMap::new());
 pub static PERMISSIONS_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Write the permission decisions atomically (temp file + rename), so
+/// a crash can never leave a torn `site-permissions.json` behind.
+/// Callers must hold the `PERMISSION_DECISIONS` lock: insert and
+/// persist are one atomic step, so a concurrent load can never read
+/// a stale file and wipe a row that was just remembered.
+fn persist_permission_decisions(map: &std::collections::BTreeMap<String, PermissionDecision>) {
+    let file = match PERMISSIONS_FILE.lock().ok().and_then(|s| s.clone()) {
+        Some(file) => file,
+        None => return,
+    };
+    let Ok(text) = serde_json::to_string_pretty(map) else {
+        return;
+    };
+    let tmp = file.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_err() {
+        return;
+    }
+    let _ = std::fs::rename(&tmp, &file);
+}
+
 pub fn load_permission_decisions(data_dir: &std::path::Path) {
     let file = data_dir.join("site-permissions.json");
-    if let Ok(text) = std::fs::read_to_string(&file)
-        && let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, bool>>(&text)
-        && let Ok(mut slot) = PERMISSION_DECISIONS.lock()
+    // Read and replace under the map lock: the file on disk is always
+    // the latest persisted snapshot, so a load that runs between a
+    // remember and its persist cannot wipe the new row.
+    if let (Ok(mut slot), Ok(text)) = (PERMISSION_DECISIONS.lock(), std::fs::read_to_string(&file))
     {
-        *slot = map;
+        // Current format first; fall back to the pre-expiry format
+        // (`"origin|label" -> bool`) so old profiles keep working.
+        let loaded =
+            serde_json::from_str::<std::collections::BTreeMap<String, PermissionDecision>>(&text)
+                .ok()
+                .or_else(|| {
+                    serde_json::from_str::<std::collections::BTreeMap<String, bool>>(&text)
+                        .ok()
+                        .map(|old| {
+                            old.into_iter()
+                                .map(|(key, allow)| {
+                                    (
+                                        key,
+                                        PermissionDecision {
+                                            allow,
+                                            granted_at: 0,
+                                            expires_at: None,
+                                        },
+                                    )
+                                })
+                                .collect()
+                        })
+                });
+        if let Some(map) = loaded {
+            *slot = map;
+        }
     }
     if let Ok(mut slot) = PERMISSIONS_FILE.lock() {
         *slot = Some(file);
@@ -77,27 +141,102 @@ pub fn init_privacy_toggles(state: &BrowserState, privacy: &Arc<Mutex<PrivacyEng
 }
 
 pub fn remember_permission(origin: &str, label: &str, allow: bool) {
-    let snapshot = {
-        let Ok(mut slot) = PERMISSION_DECISIONS.lock() else {
-            return;
-        };
-        slot.insert(format!("{origin}|{label}"), allow);
-        slot.clone()
+    remember_permission_until(origin, label, allow, None);
+}
+
+/// Remember a decision, optionally expiring at `expires_at` (Unix
+/// seconds). `None` means the decision stands until revoked.
+pub fn remember_permission_until(origin: &str, label: &str, allow: bool, expires_at: Option<u64>) {
+    let Ok(mut slot) = PERMISSION_DECISIONS.lock() else {
+        return;
     };
-    if let Ok(slot) = PERMISSIONS_FILE.lock()
-        && let Some(file) = slot.as_ref()
-        && let Ok(text) = serde_json::to_string_pretty(&snapshot)
-    {
-        let _ = std::fs::write(file, text);
-    }
+    slot.insert(
+        format!("{origin}|{label}"),
+        PermissionDecision {
+            allow,
+            granted_at: crate::workspace::now_secs(),
+            expires_at,
+        },
+    );
+    persist_permission_decisions(&slot);
 }
 
 #[cfg_attr(not(feature = "cef"), allow(dead_code))]
 pub fn permission_decision(origin: &str, label: &str) -> Option<bool> {
-    PERMISSION_DECISIONS
-        .lock()
-        .ok()
-        .and_then(|slot| slot.get(&format!("{origin}|{label}")).copied())
+    let key = format!("{origin}|{label}");
+    let now = crate::workspace::now_secs();
+    let mut slot = PERMISSION_DECISIONS.lock().ok()?;
+    let entry = slot.get(&key)?;
+    // An expired decision stops applying (and is pruned so the file
+    // does not accumulate dead entries); the site is asked again.
+    if entry.expires_at.is_some_and(|exp| now >= exp) {
+        slot.remove(&key);
+        persist_permission_decisions(&slot);
+        return None;
+    }
+    Some(entry.allow)
+}
+
+/// One row for the permissions UI: origin + label split back out.
+#[derive(Debug, Clone, Serialize)]
+pub struct PermissionEntry {
+    pub origin: String,
+    pub label: String,
+    pub allow: bool,
+    pub granted_at: u64,
+    pub expires_at: Option<u64>,
+}
+
+pub fn list_permission_decisions() -> Vec<PermissionEntry> {
+    let Ok(slot) = PERMISSION_DECISIONS.lock() else {
+        return Vec::new();
+    };
+    slot.iter()
+        .filter_map(|(key, decision)| {
+            let (origin, label) = key.split_once('|')?;
+            Some(PermissionEntry {
+                origin: origin.to_string(),
+                label: label.to_string(),
+                allow: decision.allow,
+                granted_at: decision.granted_at,
+                expires_at: decision.expires_at,
+            })
+        })
+        .collect()
+}
+
+/// Forget one remembered decision. Returns false when there was none.
+pub fn revoke_permission(origin: &str, label: &str) -> bool {
+    let Ok(mut slot) = PERMISSION_DECISIONS.lock() else {
+        return false;
+    };
+    let removed = slot.remove(&format!("{origin}|{label}")).is_some();
+    if removed {
+        persist_permission_decisions(&slot);
+    }
+    removed
+}
+
+/// Change (or clear, with `None`) a decision's expiry. Returns false
+/// when the decision does not exist.
+pub fn set_permission_expiry(origin: &str, label: &str, expires_at: Option<u64>) -> bool {
+    let Ok(mut slot) = PERMISSION_DECISIONS.lock() else {
+        return false;
+    };
+    let Some(entry) = slot.get_mut(&format!("{origin}|{label}")) else {
+        return false;
+    };
+    entry.expires_at = expires_at;
+    persist_permission_decisions(&slot);
+    true
+}
+
+/// Forget every remembered decision.
+pub fn clear_permission_decisions() {
+    if let Ok(mut slot) = PERMISSION_DECISIONS.lock() {
+        slot.clear();
+        persist_permission_decisions(&slot);
+    }
 }
 /// Address-bar suggestion query + active index, shared with popup overlay.
 pub static SUGGEST_QUERY: Mutex<(String, i32)> = Mutex::new((String::new(), 0));
@@ -169,10 +308,29 @@ pub enum UiCommand {
         activate: Option<TabRef>,
     },
     /// Show an existing tab's view (creating it from `url` if it was slept).
+    /// `zoom` is the tab's persisted zoom level, restored into the shell
+    /// only when the view is newly created (a live view keeps its own).
     ActivateTab {
         tab_id: String,
         workspace_id: String,
         url: String,
+        zoom: f64,
+    },
+    /// Discard a tab's view after it idled past the sleep timeout.
+    /// The tab stays in state and wakes on activation (re-created
+    /// from its URL); never sent for the active, pinned, or private tab.
+    SleepTab {
+        tab_id: String,
+    },
+    /// Open the topbar tab context menu in the core popup overlay:
+    /// the 46px topbar view cannot host an in-view menu. `x`/`y` are
+    /// the cursor position the overlay is anchored at.
+    TabMenu {
+        tab_id: String,
+        pinned: bool,
+        x: i32,
+        y: i32,
+        open: bool,
     },
     /// Show the split pair side by side, or a single tab when `None`.
     /// Each member is (tab_id, workspace_id, url) so a sleeping split
@@ -247,6 +405,12 @@ pub enum LiveEvent {
     LoadingChanged {
         tab_id: String,
         loading: bool,
+    },
+    /// The CEF thread reporting the active tab's new zoom level after
+    /// a zoom change, so core can persist it per tab.
+    ZoomChanged {
+        tab_id: String,
+        level: f64,
     },
     /// Keyboard shortcut that mutates tab state: close, cycle-next,
     /// cycle-prev, reopen, new-tab, index-0..8, toggle-split, toggle-collapsed.
@@ -536,6 +700,35 @@ fn persist_session(ctx: &AppContext, state: &BrowserState) {
     }
 }
 
+/// Sleep tabs idle past the timeout. Runs on the stats poll (the
+/// browser's heartbeat, ~500 ms busy / ~2 s idle), so overdue tabs
+/// are slept promptly without a dedicated timer thread. Marks the
+/// tabs slept in state first, then tells the CEF thread to discard
+/// their views; a tab with no live view is a no-op there.
+fn sweep_sleeping_tabs(ctx: &AppContext) {
+    let loading = LOADING_TABS.lock().map(|l| l.clone()).unwrap_or_default();
+    let due = {
+        let mut state = match ctx.state.lock() {
+            Ok(state) => state,
+            Err(_) => return,
+        };
+        let now = crate::workspace::now_secs();
+        let due = state.due_sleep_tabs(now, &loading);
+        if due.is_empty() {
+            return;
+        }
+        for (tab_id, _, _) in &due {
+            state.sleep_tab(tab_id);
+        }
+        persist_session(ctx, &state);
+        due
+    };
+    ctx.bump();
+    for (tab_id, _, _) in due {
+        send_cmd(ctx, UiCommand::SleepTab { tab_id });
+    }
+}
+
 /// Resolve a chrome UI asset. Secure by default: prefer the `ui/`
 /// directory next to the executable (packaged installs), then the
 /// embedded copy. The old CWD-first lookup is gone — a crafted
@@ -702,9 +895,23 @@ pub fn dispatch_request(
             json_ok(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()))
         }
         ("GET", "/api/stats") => {
+            // Idle-tab sleep sweep: the stats poll is the heartbeat.
+            sweep_sleeping_tabs(ctx);
             let downloads = DOWNLOADS.lock().map(|d| d.clone()).unwrap_or_default();
             let (live_url, live_title) =
                 LIVE_PAGE_INFO.lock().map(|p| p.clone()).unwrap_or_default();
+            // Find counts belong to the tab being viewed: each CEF
+            // browser keeps its own find state.
+            let (find_count, find_ordinal) = {
+                let active_id = ctx
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.active_tab().map(|t| t.id.clone()));
+                active_id
+                    .and_then(|id| FIND_RESULTS.lock().ok().and_then(|m| m.get(&id).copied()))
+                    .unwrap_or((0, 0))
+            };
             let payload = StatsResponse {
                 blocked_count: BLOCKED_COUNT.load(Ordering::Relaxed),
                 adblock_enabled: ADBLOCK_ENABLED.load(Ordering::Relaxed),
@@ -720,8 +927,8 @@ pub fn dispatch_request(
                     .map(|l| l.clone())
                     .unwrap_or_default(),
                 loading_tabs: LOADING_TABS.lock().map(|l| l.clone()).unwrap_or_default(),
-                find_count: FIND_RESULT.lock().map(|f| f.0).unwrap_or(0),
-                find_ordinal: FIND_RESULT.lock().map(|f| f.1).unwrap_or(0),
+                find_count,
+                find_ordinal,
                 zoom_percent: ZOOM_PERCENT.load(Ordering::Relaxed),
                 pending_permission: PENDING_PERMISSION.lock().ok().and_then(|p| p.clone()),
                 pending_extension_install: PENDING_EXTENSION_INSTALL
@@ -826,6 +1033,23 @@ pub fn dispatch_request(
             ctx.bump();
             send_cmd(ctx, UiCommand::SetLayout(req.mode.clone()));
             json_ok(format!(r#"{{"mode":"{}"}}"#, req.mode))
+        }
+        ("POST", "/api/tab-sleep") => {
+            #[derive(Deserialize)]
+            struct TabSleepRequest {
+                timeout_mins: u32,
+            }
+            let Ok(req) = serde_json::from_str::<TabSleepRequest>(body) else {
+                return bad_request();
+            };
+            {
+                let mut state = ctx.state.lock().expect("state lock poisoned");
+                // 0 disables sleeping; clamp absurd values.
+                state.tab_sleep_timeout_mins = req.timeout_mins.min(60 * 24 * 7);
+                persist_session(ctx, &state);
+            }
+            ctx.bump();
+            json_ok(r#"{"ok":true}"#.into())
         }
         ("POST", "/api/theme") => {
             let Ok(req) = serde_json::from_str::<ThemeRequest>(body) else {
@@ -946,6 +1170,7 @@ pub fn dispatch_request(
                                 tab_id: tab.id,
                                 workspace_id: state.active_workspace_id.clone(),
                                 url: tab.url,
+                                zoom: tab.zoom_level,
                             });
                         }
                     }
@@ -955,6 +1180,7 @@ pub fn dispatch_request(
                                 tab_id: tab.id,
                                 workspace_id: state.active_workspace_id.clone(),
                                 url: tab.url,
+                                zoom: tab.zoom_level,
                             });
                         }
                     }
@@ -968,6 +1194,13 @@ pub fn dispatch_request(
                         }
                     }
                     "pin" => state.toggle_pin_tab(&req.tab_id),
+                    "sleep" => {
+                        if state.sleep_tab(&req.tab_id) {
+                            commands.push(UiCommand::SleepTab {
+                                tab_id: req.tab_id.clone(),
+                            });
+                        }
+                    }
                     _ => return bad_request(),
                 }
                 persist_session(ctx, &state);
@@ -1013,6 +1246,34 @@ pub fn dispatch_request(
                     kind: req.kind,
                     open: req.open,
                     height: req.height.clamp(0, 640),
+                },
+            );
+            json_ok("{}".into())
+        }
+        ("POST", "/api/tabmenu") => {
+            #[derive(Deserialize)]
+            struct TabMenuRequest {
+                tab_id: String,
+                #[serde(default)]
+                pinned: bool,
+                #[serde(default)]
+                x: i32,
+                #[serde(default)]
+                y: i32,
+                #[serde(default)]
+                open: bool,
+            }
+            let Ok(req) = serde_json::from_str::<TabMenuRequest>(body) else {
+                return bad_request();
+            };
+            send_cmd(
+                ctx,
+                UiCommand::TabMenu {
+                    tab_id: req.tab_id,
+                    pinned: req.pinned,
+                    x: req.x,
+                    y: req.y,
+                    open: req.open,
                 },
             );
             json_ok("{}".into())
@@ -1064,6 +1325,41 @@ pub fn dispatch_request(
                 send_cmd(ctx, UiCommand::PermissionDecision { allow: req.allow });
             }
             json_ok("{}".into())
+        }
+        ("GET", "/api/permissions") => {
+            json_ok(serde_json::json!({ "permissions": list_permission_decisions() }).to_string())
+        }
+        ("POST", "/api/permissions") => {
+            #[derive(Deserialize)]
+            struct PermManageRequest {
+                action: String,
+                #[serde(default)]
+                origin: String,
+                #[serde(default)]
+                label: String,
+                #[serde(default)]
+                expires_at: Option<u64>,
+            }
+            let Ok(req) = serde_json::from_str::<PermManageRequest>(body) else {
+                return bad_request();
+            };
+            let ok = match req.action.as_str() {
+                "revoke" => revoke_permission(&req.origin, &req.label),
+                "expiry" => set_permission_expiry(&req.origin, &req.label, req.expires_at),
+                "clear" => {
+                    clear_permission_decisions();
+                    true
+                }
+                _ => return bad_request(),
+            };
+            ctx.bump();
+            json_ok(
+                serde_json::json!({
+                    "ok": ok,
+                    "permissions": list_permission_decisions(),
+                })
+                .to_string(),
+            )
         }
         ("POST", "/api/extension-install") => {
             #[derive(Deserialize)]
@@ -1302,6 +1598,7 @@ pub fn dispatch_request(
                                 tab_id: tab.id,
                                 workspace_id: state.active_workspace_id.clone(),
                                 url: tab.url,
+                                zoom: tab.zoom_level,
                             });
                         }
                     }
@@ -1360,6 +1657,7 @@ pub fn dispatch_request(
                         tab_id: tab.id,
                         workspace_id: state.active_workspace_id.clone(),
                         url: tab.url,
+                        zoom: tab.zoom_level,
                     });
                 persist_session(ctx, &state);
                 (state.active_workspace_id.clone(), active_name, command)
@@ -1413,6 +1711,34 @@ pub fn dispatch_request(
                 "install" => extensions::install_extension(&ctx.data_dir, &req.input).map(|_| ()),
                 "toggle" => extensions::set_enabled(&ctx.data_dir, &req.id, req.enabled),
                 "remove" => extensions::remove_extension(&ctx.data_dir, &req.id),
+                "update" => {
+                    return match extensions::update_extension(&ctx.data_dir, &req.id) {
+                        Ok(update) => json_ok(
+                            serde_json::json!({
+                                "extensions": extensions::list_extensions(&ctx.data_dir),
+                                "update": update,
+                                "restart_required": true,
+                            })
+                            .to_string(),
+                        ),
+                        Err(msg) => (
+                            "400 Bad Request",
+                            "application/json",
+                            serde_json::json!({ "error": msg }).to_string(),
+                        ),
+                    };
+                }
+                "update-all" => {
+                    let updates = extensions::update_all_extensions(&ctx.data_dir);
+                    return json_ok(
+                        serde_json::json!({
+                            "extensions": extensions::list_extensions(&ctx.data_dir),
+                            "updates": updates,
+                            "restart_required": true,
+                        })
+                        .to_string(),
+                    );
+                }
                 _ => Err("unknown action".to_string()),
             };
             match result {
@@ -1491,6 +1817,12 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                     tabs.retain(|t| t != &tab_id);
                 }
             }
+        }
+        LiveEvent::ZoomChanged { tab_id, level } => {
+            let mut state = ctx.state.lock().expect("state lock poisoned");
+            state.set_tab_zoom(&tab_id, level);
+            persist_session(ctx, &state);
+            ctx.bump();
         }
         LiveEvent::UrlChanged { tab_id, url } => {
             let is_active = {
@@ -1582,6 +1914,7 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                                 tab_id: tab.id,
                                 workspace_id: state.active_workspace_id.clone(),
                                 url: tab.url,
+                                zoom: tab.zoom_level,
                             });
                         }
                     }
@@ -1679,6 +2012,7 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                                 tab_id: tab.id,
                                 workspace_id: state.active_workspace_id.clone(),
                                 url: tab.url,
+                                zoom: tab.zoom_level,
                             });
                         }
                     }
@@ -1787,16 +2121,26 @@ pub fn serve(ctx: Arc<AppContext>, port: u16) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    // A fresh data dir per context: AppContext::new loads the
+    // permission store from it, and sharing one dir would let one
+    // test's load replace the process-global map under another test.
     fn test_ctx() -> AppContext {
+        static CTX_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = CTX_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vesper-test-ctx-{}-{n}", std::process::id()));
         AppContext::new(
             PrivacyEngine::new(&[]),
             Theme::default(),
             BrowserState::default(),
             None,
             None,
-            std::env::temp_dir(),
+            dir,
         )
     }
+
+    /// The two permission-store tests replace/clear the process-global
+    /// map, so they must not run concurrently with each other.
+    static PERMISSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn auth_headers(ctx: &AppContext) -> Vec<(String, String)> {
         vec![
@@ -2095,5 +2439,209 @@ mod tests {
         ADBLOCK_ENABLED.store(true, Ordering::Relaxed);
         HTTPS_ONLY_ENABLED.store(true, Ordering::Relaxed);
         STRIP_PARAMS_ENABLED.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn permission_decisions_expire_revoke_and_clear() {
+        let _perm_guard = PERMISSION_TEST_LOCK.lock().expect("permission test lock");
+        // Unique origin so this test cannot see another test's rows.
+        let origin = "https://round4-perms.example";
+        let now = crate::workspace::now_secs();
+        remember_permission_until(origin, "camera", true, Some(now + 3600));
+        remember_permission_until(origin, "microphone", false, Some(now.saturating_sub(1)));
+        // A future expiry still applies; a past one is gone (pruned).
+        assert_eq!(permission_decision(origin, "camera"), Some(true));
+        assert_eq!(permission_decision(origin, "microphone"), None);
+        // The pruned row is gone from the list too.
+        let listed = list_permission_decisions();
+        assert!(
+            listed
+                .iter()
+                .any(|e| e.origin == origin && e.label == "camera")
+        );
+        assert!(
+            !listed
+                .iter()
+                .any(|e| e.origin == origin && e.label == "microphone")
+        );
+        // Expiry can be changed, then the row revoked.
+        assert!(set_permission_expiry(origin, "camera", Some(now + 60)));
+        assert!(
+            list_permission_decisions()
+                .iter()
+                .any(|e| e.origin == origin && e.expires_at == Some(now + 60))
+        );
+        assert!(revoke_permission(origin, "camera"));
+        assert!(!revoke_permission(origin, "camera"));
+        assert_eq!(permission_decision(origin, "camera"), None);
+        // Old-format files (bool map) still load.
+        let dir = std::env::temp_dir().join(format!("vesper-perms-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("site-permissions.json"),
+            r#"{"https://old.example|location":true}"#,
+        )
+        .unwrap();
+        load_permission_decisions(&dir);
+        assert_eq!(
+            permission_decision("https://old.example", "location"),
+            Some(true)
+        );
+        clear_permission_decisions();
+        assert!(list_permission_decisions().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permissions_endpoints_list_and_revoke() {
+        let _perm_guard = PERMISSION_TEST_LOCK.lock().expect("permission test lock");
+        let ctx = test_ctx();
+        let origin = "https://round4-endpoint.example";
+        remember_permission(origin, "location", true);
+        let (status, _, body) =
+            dispatch_request(&ctx, "GET", "/api/permissions", "", &auth_headers(&ctx), "");
+        assert_eq!(status, "200 OK");
+        assert!(body.contains(origin));
+        let (status, _, body) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/permissions",
+            "",
+            &auth_headers(&ctx),
+            &format!(r#"{{"action":"revoke","origin":"{origin}","label":"location"}}"#),
+        );
+        assert_eq!(status, "200 OK");
+        assert!(body.contains(r#""ok":true"#));
+        assert!(!body.contains(origin));
+        // Unknown actions are rejected.
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/permissions",
+            "",
+            &auth_headers(&ctx),
+            r#"{"action":"explode"}"#,
+        );
+        assert_eq!(status, "400 Bad Request");
+    }
+
+    #[test]
+    fn tab_sleep_endpoint_sets_and_clamps_timeout() {
+        let ctx = test_ctx();
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/tab-sleep",
+            "",
+            &auth_headers(&ctx),
+            r#"{"timeout_mins":5}"#,
+        );
+        assert_eq!(status, "200 OK");
+        assert_eq!(ctx.state.lock().unwrap().tab_sleep_timeout_mins, 5);
+        // Absurd values clamp to one week; malformed bodies are 400s.
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/tab-sleep",
+            "",
+            &auth_headers(&ctx),
+            r#"{"timeout_mins":999999}"#,
+        );
+        assert_eq!(status, "200 OK");
+        assert_eq!(
+            ctx.state.lock().unwrap().tab_sleep_timeout_mins,
+            60 * 24 * 7
+        );
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/tab-sleep",
+            "",
+            &auth_headers(&ctx),
+            "not json",
+        );
+        assert_eq!(status, "400 Bad Request");
+    }
+
+    #[test]
+    fn stats_poll_sleeps_idle_tabs() {
+        let ctx = test_ctx();
+        let idle_id = {
+            let mut state = ctx.state.lock().unwrap();
+            let tab = state.create_tab("https://idle.example".into(), "idle".into());
+            // Backdate past the default 30-minute timeout.
+            for ws in &mut state.workspaces {
+                for t in &mut ws.tabs {
+                    t.last_active = crate::workspace::now_secs().saturating_sub(3600);
+                }
+            }
+            // tab-1 stays the visible active tab, so only the new tab is due.
+            state.activate_tab("tab-1");
+            tab.id.clone()
+        };
+        let (status, _, _) =
+            dispatch_request(&ctx, "GET", "/api/stats", "", &auth_headers(&ctx), "");
+        assert_eq!(status, "200 OK");
+        let state = ctx.state.lock().unwrap();
+        let tab = state
+            .workspace_of_tab(&idle_id)
+            .and_then(|ws| ws.tabs.iter().find(|t| t.id == idle_id))
+            .unwrap();
+        assert!(tab.sleeping);
+        // The active tab was not slept.
+        assert!(!state.active_tab().unwrap().sleeping);
+    }
+
+    #[test]
+    fn tabs_sleep_action_marks_and_ignores_active() {
+        let ctx = test_ctx();
+        let (idle_id, active_id) = {
+            let mut state = ctx.state.lock().unwrap();
+            let idle = state.create_tab("https://idle.example".into(), "idle".into());
+            // The new tab is active by construction; switch back so
+            // the sleep target is genuinely idle.
+            state.activate_tab("tab-1");
+            let active = state.active_tab().unwrap().id.clone();
+            (idle.id, active)
+        };
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/tabs",
+            "",
+            &auth_headers(&ctx),
+            &format!(r#"{{"action":"sleep","tab_id":"{idle_id}"}}"#),
+        );
+        assert_eq!(status, "200 OK");
+        assert!(
+            ctx.state
+                .lock()
+                .unwrap()
+                .workspace_of_tab(&idle_id)
+                .and_then(|ws| ws.tabs.iter().find(|t| t.id == idle_id))
+                .is_some_and(|t| t.sleeping)
+        );
+        // Sleeping the active tab is refused (still 200, just no-op).
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/tabs",
+            "",
+            &auth_headers(&ctx),
+            &format!(r#"{{"action":"sleep","tab_id":"{active_id}"}}"#),
+        );
+        assert_eq!(status, "200 OK");
+        assert!(!ctx.state.lock().unwrap().active_tab().unwrap().sleeping);
+        // Waking happens through activate.
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/tabs",
+            "",
+            &auth_headers(&ctx),
+            &format!(r#"{{"action":"activate","tab_id":"{idle_id}"}}"#),
+        );
+        assert_eq!(status, "200 OK");
+        assert!(!ctx.state.lock().unwrap().active_tab().unwrap().sleeping);
     }
 }

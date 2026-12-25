@@ -28,6 +28,15 @@ pub struct Tab {
     pub url: String,
     pub pinned: bool,
     pub sleeping: bool,
+    /// Unix seconds the tab was last the active tab (or navigated).
+    /// Drives the idle-sleep sweep; 0 means "unknown" and is filled
+    /// in by `normalize()` when an old session loads.
+    #[serde(default)]
+    pub last_active: u64,
+    /// CEF zoom level for this tab (0.0 = 100%). Persisted per tab so
+    /// a slept or restarted tab keeps its zoom instead of resetting.
+    #[serde(default)]
+    pub zoom_level: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,7 +102,16 @@ pub struct BrowserState {
     pub https_only: bool,
     #[serde(default = "default_true")]
     pub strip_params: bool,
+    /// Idle minutes after which a background tab is put to sleep
+    /// (its view is discarded; waking re-creates it from the URL).
+    /// 0 disables sleeping entirely. Default 30.
+    #[serde(default = "default_tab_sleep_timeout")]
+    pub tab_sleep_timeout_mins: u32,
     pub next_tab_seq: usize,
+}
+
+fn default_tab_sleep_timeout() -> u32 {
+    30
 }
 
 fn default_true() -> bool {
@@ -152,6 +170,8 @@ impl Default for BrowserState {
                 url: "https://duckduckgo.com".into(),
                 pinned: false,
                 sleeping: false,
+                last_active: now_secs(),
+                zoom_level: 0.0,
             }],
             active_tab_id: Some("tab-1".into()),
         };
@@ -172,6 +192,7 @@ impl Default for BrowserState {
             adblock_enabled: true,
             https_only: true,
             strip_params: true,
+            tab_sleep_timeout_mins: default_tab_sleep_timeout(),
             next_tab_seq: 2,
         }
     }
@@ -223,6 +244,11 @@ impl BrowserState {
         {
             self.active_workspace_id = self.workspaces[0].id.clone();
         }
+        // Sleep timeout: 0 disables sleeping; clamp absurd values.
+        if self.tab_sleep_timeout_mins > 60 * 24 * 7 {
+            self.tab_sleep_timeout_mins = 60 * 24 * 7;
+        }
+        let now = now_secs();
         let mut max_seq = self.next_tab_seq;
         for ws in &mut self.workspaces {
             if ws.tabs.is_empty() {
@@ -233,6 +259,8 @@ impl BrowserState {
                     url: "https://duckduckgo.com".into(),
                     pinned: false,
                     sleeping: false,
+                    last_active: now_secs(),
+                    zoom_level: 0.0,
                 });
             }
             let active_ok = ws
@@ -243,13 +271,19 @@ impl BrowserState {
             if !active_ok {
                 ws.active_tab_id = ws.tabs.first().map(|t| t.id.clone());
             }
-            for tab in &ws.tabs {
+            for tab in &mut ws.tabs {
                 if let Some(n) = tab
                     .id
                     .strip_prefix("tab-")
                     .and_then(|s| s.parse::<usize>().ok())
                 {
                     max_seq = max_seq.max(n + 1);
+                }
+                // Sessions written before last_active existed have 0;
+                // treat them as just active so nothing is slept the
+                // moment an old session loads.
+                if tab.last_active == 0 {
+                    tab.last_active = now;
                 }
             }
         }
@@ -334,6 +368,8 @@ impl BrowserState {
             url,
             pinned: false,
             sleeping: false,
+            last_active: now_secs(),
+            zoom_level: 0.0,
         };
         if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
             ws.tabs.push(tab.clone());
@@ -359,6 +395,8 @@ impl BrowserState {
             url,
             pinned: false,
             sleeping: false,
+            last_active: now_secs(),
+            zoom_level: 0.0,
         };
         if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) {
             ws.tabs.push(tab.clone());
@@ -400,6 +438,8 @@ impl BrowserState {
                 url: "https://duckduckgo.com".into(),
                 pinned: false,
                 sleeping: false,
+                last_active: now_secs(),
+                zoom_level: 0.0,
             });
             ws.active_tab_id = Some(id);
         } else if ws.active_tab_id.as_deref() == Some(tab_id) {
@@ -429,9 +469,80 @@ impl BrowserState {
         let ws_id = self.workspace_of_tab(tab_id)?.id.clone();
         self.active_workspace_id = ws_id.clone();
         let ws = self.workspaces.iter_mut().find(|w| w.id == ws_id)?;
-        let url = ws.tabs.iter().find(|t| t.id == tab_id)?.url.clone();
+        let url = ws.tabs.iter_mut().find(|t| t.id == tab_id).map(|t| {
+            // Waking a slept tab: it is live again, and its idle
+            // clock restarts now.
+            t.sleeping = false;
+            t.last_active = now_secs();
+            t.url.clone()
+        })?;
         ws.active_tab_id = Some(tab_id.to_string());
         Some(url)
+    }
+
+    /// Tabs due to be put to sleep: idle longer than the timeout,
+    /// never the active tab, never pinned, never private (a private
+    /// tab's in-memory session would be lost), never in a split pair,
+    /// never currently loading. Returns (tab_id, workspace_id, url).
+    /// Sleeping is disabled entirely when the timeout is 0.
+    pub fn due_sleep_tabs(&self, now: u64, loading: &[String]) -> Vec<(String, String, String)> {
+        let timeout = (self.tab_sleep_timeout_mins as u64).saturating_mul(60);
+        if timeout == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for ws in &self.workspaces {
+            for tab in &ws.tabs {
+                // Only the active tab of the *active* workspace is
+                // exempt: the active tab of an inactive workspace is
+                // idle too, and switching workspaces wakes it.
+                let is_visible_active = self.active_workspace_id == ws.id
+                    && ws.active_tab_id.as_deref() == Some(tab.id.as_str());
+                if tab.sleeping
+                    || tab.pinned
+                    || tab.id.starts_with("privtab")
+                    || is_visible_active
+                    || self
+                        .split_tab_ids
+                        .as_ref()
+                        .is_some_and(|(a, b)| a == &tab.id || b == &tab.id)
+                    || loading.iter().any(|id| id == &tab.id)
+                {
+                    continue;
+                }
+                if now.saturating_sub(tab.last_active) >= timeout {
+                    out.push((tab.id.clone(), ws.id.clone(), tab.url.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Mark a tab slept (its view is discarded by the CEF side).
+    /// Returns false when the tab does not exist or must never sleep.
+    pub fn sleep_tab(&mut self, tab_id: &str) -> bool {
+        for ws in &mut self.workspaces {
+            if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let is_visible_active = self.active_workspace_id == ws.id
+                    && ws.active_tab_id.as_deref() == Some(tab_id);
+                if tab.pinned || tab.id.starts_with("privtab") || is_visible_active {
+                    return false;
+                }
+                tab.sleeping = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Record a tab's zoom level (persisted so sleep/restart keeps it).
+    pub fn set_tab_zoom(&mut self, tab_id: &str, level: f64) {
+        for ws in &mut self.workspaces {
+            if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.zoom_level = level;
+                return;
+            }
+        }
     }
 
     /// Ctrl+Tab / Ctrl+Shift+Tab within the active workspace.
@@ -485,6 +596,8 @@ impl BrowserState {
             if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
                 if let Some(url) = url.filter(|u| !u.is_empty()) {
                     tab.url = url.to_string();
+                    // A navigation is activity: the idle clock restarts.
+                    tab.last_active = now_secs();
                 }
                 if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
                     tab.title = title.trim().to_string();
@@ -550,6 +663,8 @@ impl BrowserState {
                 url: "https://duckduckgo.com".into(),
                 pinned: false,
                 sleeping: false,
+                last_active: now_secs(),
+                zoom_level: 0.0,
             }],
             active_tab_id: Some(tab_id),
         };
@@ -759,6 +874,95 @@ mod tests {
         state.normalize();
         assert_eq!(state.layout, "collapsed");
         assert_eq!(state.layout_before_collapsed, "vertical");
+    }
+
+    #[test]
+    fn sleep_sweep_finds_idle_tabs_only() {
+        let mut state = BrowserState::default();
+        let idle = state.create_tab("https://idle.example".into(), "idle".into());
+        let pinned = state.create_tab("https://pinned.example".into(), "pinned".into());
+        state.toggle_pin_tab(&pinned.id);
+        let private = state.create_private_tab("https://private.example".into());
+        let loading = state.create_tab("https://loading.example".into(), "loading".into());
+        // tab-1 is the visible active tab again: never due, however idle.
+        state.activate_tab("tab-1");
+        // Backdate every tab well past the 30-minute default timeout.
+        let old = now_secs().saturating_sub(3600);
+        for ws in &mut state.workspaces {
+            for tab in &mut ws.tabs {
+                tab.last_active = old;
+            }
+        }
+        let due = state.due_sleep_tabs(now_secs(), std::slice::from_ref(&loading.id));
+        let ids: Vec<&str> = due.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec![idle.id.as_str()]);
+        assert!(!ids.contains(&"tab-1"));
+        assert!(!ids.contains(&pinned.id.as_str()));
+        assert!(!ids.contains(&private.id.as_str()));
+        assert!(!ids.contains(&loading.id.as_str()));
+    }
+
+    #[test]
+    fn sleep_sweep_respects_split_and_timeout_zero() {
+        let mut state = BrowserState::default();
+        let a = state.create_tab("https://a.example".into(), "A".into());
+        let b = state.create_tab("https://b.example".into(), "B".into());
+        state.activate_tab("tab-1");
+        state.split_tab_ids = Some((a.id.clone(), b.id.clone()));
+        let old = now_secs().saturating_sub(3600);
+        for ws in &mut state.workspaces {
+            for tab in &mut ws.tabs {
+                tab.last_active = old;
+            }
+        }
+        // Both tabs are in the split pair: neither is due.
+        assert!(state.due_sleep_tabs(now_secs(), &[]).is_empty());
+        state.split_tab_ids = None;
+        // Split cleared, but a zero timeout disables sleeping entirely.
+        state.tab_sleep_timeout_mins = 0;
+        assert!(state.due_sleep_tabs(now_secs(), &[]).is_empty());
+        state.tab_sleep_timeout_mins = 30;
+        // tab-1 is the visible active tab, so only a and b are due.
+        let due = state.due_sleep_tabs(now_secs(), &[]);
+        let ids: Vec<&str> = due.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec![a.id.as_str(), b.id.as_str()]);
+    }
+
+    #[test]
+    fn sleep_and_wake_round_trip() {
+        let mut state = BrowserState::default();
+        let first = state.create_tab("https://sleepy.example".into(), "sleepy".into());
+        let second = state.create_tab("https://awake.example".into(), "awake".into());
+        // `first` is idle now that `second` is active: it may sleep.
+        assert!(state.sleep_tab(&first.id));
+        // The active tab refuses to sleep.
+        assert!(!state.sleep_tab(&second.id));
+        // Activating the slept tab wakes it and restarts its idle clock.
+        state.activate_tab(&first.id);
+        let woken = state.active_tab().unwrap();
+        assert!(!woken.sleeping);
+        assert!(woken.last_active >= now_secs().saturating_sub(2));
+    }
+
+    #[test]
+    fn old_session_tabs_are_not_slept_on_load() {
+        // Sessions written before last_active existed load with 0;
+        // normalize() must stamp them so the sweep cannot fire at once.
+        let json = r##"{"workspaces":[{"id":"ws-personal","name":"Personal","accent":"#8fd0a8","compact_sidebar":false,"tabs":[{"id":"tab-1","title":"DuckDuckGo","url":"https://duckduckgo.com","pinned":false,"sleeping":false}],"active_tab_id":"tab-1"}],"active_workspace_id":"ws-personal","split_tab_ids":null,"layout":"collapsed","auto_hide":"none","bookmarks":[],"pinned":[],"history":[],"closed_tabs":[],"theme_mode":"dark","accent":"#8fd0a8","adblock_allowlist":[],"next_tab_seq":2}"##;
+        let mut state: BrowserState = serde_json::from_str(json).unwrap();
+        // load() runs normalize(); mirror that here.
+        state.normalize();
+        let tab = state.active_tab().unwrap();
+        assert!(tab.last_active > 0);
+        assert!(state.due_sleep_tabs(now_secs(), &[]).is_empty());
+    }
+
+    #[test]
+    fn tab_zoom_level_is_remembered() {
+        let mut state = BrowserState::default();
+        let tab = state.create_tab("https://zoom.example".into(), "zoom".into());
+        state.set_tab_zoom(&tab.id, 0.5);
+        assert_eq!(state.active_tab().unwrap().zoom_level, 0.5);
     }
 
     #[test]

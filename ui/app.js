@@ -93,6 +93,11 @@ const state = {
   themeMode: "dark",
   accent: "#8fd0a8",
   findOpen: false,
+  // Find-in-page query per tab id: switching tabs restores that
+  // tab's query instead of showing the last tab's.
+  findByTab: {},
+  // Idle minutes after which a background tab sleeps (0 = never).
+  tabSleepTimeoutMins: 30,
   allowlist: [],
   loadingTabs: new Set(),
   optimisticLoading: new Set(),
@@ -287,6 +292,10 @@ async function syncState() {
         ws.tabs = (ws.tabs || []).filter((t) => !state.closedTabIds.has(t.id));
         for (const t of ws.tabs) present.add(t.id);
       }
+      // Find queries belong to tabs: forget them when the tab is gone.
+      for (const id of Object.keys(state.findByTab)) {
+        if (!present.has(id)) delete state.findByTab[id];
+      }
       // Poll confirms absence -> forget the id. If core still returns
       // it (POST not landed yet), keep filtering it out locally.
       for (const id of [...state.closedTabIds]) {
@@ -315,8 +324,26 @@ async function syncState() {
       state.layoutBeforeCollapsed = s.layout_before_collapsed;
     }
     state.autoHide = s.auto_hide || "none";
+    state.tabSleepTimeoutMins = Number.isFinite(s.tab_sleep_timeout_mins)
+      ? s.tab_sleep_timeout_mins
+      : 30;
+    syncSelect("opt-tab-sleep", String(state.tabSleepTimeoutMins));
+    document.querySelectorAll(".opt-tab-sleep-select").forEach((select) => {
+      if (document.activeElement !== select) select.value = String(state.tabSleepTimeoutMins);
+    });
     document.body.classList.remove("loading");
     state.stateLoaded = true;
+    // Per-tab find: switching tabs restores the new tab's query in
+    // the find bar (the page keeps its own highlights; only the
+    // chrome input is per-tab). Never fight the user mid-typing.
+    if (state.findOpen) {
+      const { input } = findElements();
+      if (input && document.activeElement !== input) {
+        const activeId = tabData().activeId;
+        const query = activeId ? (state.findByTab[activeId] || "") : "";
+        if (input.value !== query) input.value = query;
+      }
+    }
     renderChrome();
   } catch {
     setCoreOnline(false);
@@ -450,6 +477,13 @@ function syncToggle(id, value) {
   if (!input) return;
   if (document.activeElement === input) return; // never fight the user
   if (input.checked !== !!value) input.checked = !!value;
+}
+
+function syncSelect(id, value) {
+  const select = el(id);
+  if (!select) return;
+  if (document.activeElement === select) return; // never fight the user
+  if (select.value !== value) select.value = value;
 }
 
 /* Theme palettes — must match src/theme.rs exactly. Auto resolves
@@ -827,6 +861,7 @@ function renderTabs() {
       const btn = document.createElement("button");
       btn.className = "topbar-tab tab-enter"
         + (tab.id === activeId ? " active" : "")
+        + (tab.sleeping ? " sleeping" : "")
         + (inSplit(tab.id) ? " in-split" : "");
       btn.title = `${displayTitle(tab)}\n${tab.url}`;
       btn.dataset.focusKey = `tab-top:${tab.id}`;
@@ -860,6 +895,18 @@ function renderTabs() {
         if (e.button !== 1) return;
         e.preventDefault();
         closeTab(tab.id);
+      });
+      // The 46px topbar view cannot host an in-view menu, so the
+      // context menu floats in the core popup overlay instead.
+      btn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        post("/api/tabmenu", {
+          tab_id: tab.id,
+          pinned: !!tab.pinned,
+          x: e.clientX,
+          y: e.clientY,
+          open: true,
+        });
       });
       return btn;
     }));
@@ -992,10 +1039,11 @@ function showDrawerPanel(panel) {
   state.drawerPanel = panel;
   state.drawerOpen = true;
   drawerEl.classList.remove("hidden");
-  for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"]) {
+  for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions", "permissions"]) {
     el(`drawer-tab-${name}`).classList.toggle("active", name === panel);
     el(`panel-${name}`).classList.toggle("hidden", name !== panel);
   }
+  if (panel === "permissions") loadPermissions();
   const panelEl = el(`panel-${panel}`);
   if (panelEl) {
     panelEl.classList.remove("panel-enter");
@@ -1045,6 +1093,11 @@ function openFindBar() {
   state.findOpen = true;
   form.classList.remove("hidden");
   if (urlForm) urlForm.classList.add("hidden");
+  // Restore this tab's last query (queries persist per tab even
+  // after the bar is closed); a tab never searched starts empty.
+  const activeId = tabData().activeId;
+  const query = activeId ? (state.findByTab[activeId] || "") : "";
+  if (input.value !== query) input.value = query;
   input.focus();
   input.select();
 }
@@ -1061,6 +1114,9 @@ function closeFindBar() {
 
 function runFind(forward) {
   const { input } = findElements();
+  // Remember the query for this tab, so switching tabs restores it.
+  const activeId = tabData().activeId;
+  if (activeId) state.findByTab[activeId] = input.value;
   post("/api/find", { query: input.value, forward, stop: false });
 }
 
@@ -1153,7 +1209,7 @@ on("shield-badge", "click", () => toggleDrawer("adblock"));
 on("open-bookmarks-btn", "click", () => toggleDrawer("bookmarks"));
 on("open-downloads-btn", "click", () => toggleDrawer("downloads"));
 on("open-history-btn", "click", () => toggleDrawer("history"));
-for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"]) {
+for (const name of ["settings", "adblock", "bookmarks", "history", "downloads", "extensions", "permissions"]) {
   on(`drawer-tab-${name}`, "click", () => showDrawerPanel(name));
 }
 on("drawer-close", "click", closeDrawer);
@@ -1167,6 +1223,15 @@ document.querySelectorAll(".opt-autohide-select").forEach((select) => {
     state.autoHide = e.target.value;
     document.body.dataset.autohide = state.autoHide;
     await post("/api/autohide", { mode: state.autoHide });
+    syncState();
+  });
+});
+
+document.querySelectorAll(".opt-tab-sleep-select").forEach((select) => {
+  select.addEventListener("change", async (e) => {
+    const mins = Math.max(0, parseInt(e.target.value, 10) || 0);
+    state.tabSleepTimeoutMins = mins;
+    await post("/api/tab-sleep", { timeout_mins: mins });
     syncState();
   });
 });
@@ -1586,6 +1651,21 @@ function renderExtensions(list) {
       desc.className = "ext-desc";
       desc.textContent = ext.description || ext.id;
       meta.append(name, desc);
+      // What the extension can do: API permissions + the sites it
+      // can read/change. Nothing here is hidden from the user.
+      const perms = [...(ext.permissions || []), ...(ext.host_permissions || [])];
+      if (perms.length) {
+        const perm = document.createElement("div");
+        perm.className = "ext-perms";
+        perm.textContent = `Can access: ${perms.join(", ")}`;
+        meta.appendChild(perm);
+      }
+      if (ext.optional_permissions && ext.optional_permissions.length) {
+        const opt = document.createElement("div");
+        opt.className = "ext-perms ext-perms-optional";
+        opt.textContent = `May ask for later: ${ext.optional_permissions.join(", ")}`;
+        meta.appendChild(opt);
+      }
       const toggle = document.createElement("input");
       toggle.type = "checkbox";
       toggle.className = "switch";
@@ -1593,13 +1673,22 @@ function renderExtensions(list) {
       toggle.title = "Enable/disable (applies on restart)";
       toggle.addEventListener("change", () =>
         extAction({ action: "toggle", id: ext.id, enabled: toggle.checked }));
+      const update = document.createElement("button");
+      update.type = "button";
+      update.className = "chip-btn";
+      update.textContent = "Update";
+      update.title = "Download the latest version from the Web Store (only if newer)";
+      update.addEventListener("click", () => {
+        extStatus("Checking for an update…");
+        extAction({ action: "update", id: ext.id });
+      });
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "chip-btn danger-chip";
       remove.textContent = "Remove";
       remove.addEventListener("click", () =>
         extAction({ action: "remove", id: ext.id }));
-      li.append(meta, toggle, remove);
+      li.append(meta, toggle, update, remove);
       ul.appendChild(li);
     }
   }
@@ -1614,7 +1703,18 @@ async function extAction(payload) {
   try {
     const data = await apiJson("/api/extensions", payload);
     renderExtensions(data.extensions || []);
-    extStatus("Done — restart Vesper to apply.");
+    if (data.update) {
+      extStatus(`${data.update.message} — restart Vesper to apply.`);
+    } else if (data.updates) {
+      const done = data.updates.filter((u) => u.updated).length;
+      extStatus(
+        done
+          ? `${done} extension${done === 1 ? "" : "s"} updated — restart Vesper to apply.`
+          : "All extensions are up to date.",
+      );
+    } else {
+      extStatus("Done — restart Vesper to apply.");
+    }
   } catch (err) {
     extStatus(err.message);
   }
@@ -1637,6 +1737,129 @@ for (const [inputId, btnId] of [["ext-input", "ext-install-btn"], ["sp-ext-input
   });
 }
 loadExtensions();
+
+const extUpdateAllBtn = el("ext-update-all-btn");
+if (extUpdateAllBtn) {
+  extUpdateAllBtn.addEventListener("click", async () => {
+    extStatus("Checking all extensions for updates…");
+    await extAction({ action: "update-all" });
+  });
+}
+
+/* ---------------- site permissions ---------------- */
+function permStatus(msg) {
+  for (const id of ["perm-status", "sp-perm-status"]) {
+    const node = el(id);
+    if (node) node.textContent = msg;
+  }
+}
+
+function renderPermissions(list) {
+  for (const [listId, countId] of [["perm-list", "perm-count"], ["sp-perm-list", "sp-perm-count"]]) {
+    const ul = el(listId);
+    if (!ul) continue;
+    const count = el(countId);
+    if (count) {
+      count.textContent = list.length
+        ? `${list.length} remembered decision${list.length === 1 ? "" : "s"}`
+        : "No remembered decisions.";
+    }
+    ul.textContent = "";
+    if (!list.length) {
+      const li = document.createElement("li");
+      li.className = "ext-empty";
+      li.textContent = "Nothing remembered yet — decisions appear here after you answer a permission prompt.";
+      ul.appendChild(li);
+      continue;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    for (const perm of list) {
+      const li = document.createElement("li");
+      li.className = "perm-item";
+      const meta = document.createElement("div");
+      meta.className = "perm-meta";
+      const origin = document.createElement("div");
+      origin.className = "perm-origin";
+      origin.textContent = perm.origin;
+      const label = document.createElement("div");
+      label.className = "perm-label";
+      label.textContent = perm.label;
+      meta.append(origin, label);
+      const badge = document.createElement("span");
+      badge.className = "perm-badge" + (perm.allow ? " perm-allow" : " perm-block");
+      badge.textContent = perm.allow ? "Allowed" : "Blocked";
+      // Expiry picker: values are absolute times computed from now,
+      // the selected one is the bucket the stored expiry falls in.
+      const expiry = document.createElement("select");
+      expiry.className = "select-input perm-expiry";
+      expiry.setAttribute("aria-label", "Expiry");
+      const options = [
+        ["", "Never"],
+        [String(now + 86400), "1 day"],
+        [String(now + 7 * 86400), "7 days"],
+        [String(now + 30 * 86400), "30 days"],
+      ];
+      for (const [value, text] of options) {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = text;
+        expiry.appendChild(opt);
+      }
+      const remaining = perm.expires_at ? perm.expires_at - now : null;
+      expiry.value = remaining === null
+        ? ""
+        : remaining <= 36 * 3600
+          ? options[1][0]
+          : remaining <= 10 * 86400
+            ? options[2][0]
+            : options[3][0];
+      expiry.title = perm.expires_at
+        ? `Expires ${new Date(perm.expires_at * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`
+        : "Never expires";
+      expiry.addEventListener("change", async () => {
+        const expiresAt = expiry.value ? Number(expiry.value) : null;
+        await permAction({
+          action: "expiry",
+          origin: perm.origin,
+          label: perm.label,
+          expires_at: expiresAt,
+        });
+      });
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "chip-btn danger-chip";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () =>
+        permAction({ action: "revoke", origin: perm.origin, label: perm.label }));
+      li.append(meta, badge, expiry, revoke);
+      ul.appendChild(li);
+    }
+  }
+}
+
+async function permAction(payload) {
+  try {
+    const data = await apiJson("/api/permissions", payload);
+    renderPermissions(data.permissions || []);
+    permStatus(payload.action === "clear" ? "All decisions cleared." : "");
+  } catch (err) {
+    permStatus(err.message);
+  }
+}
+
+async function loadPermissions() {
+  try {
+    const data = await apiJson("/api/permissions");
+    renderPermissions(data.permissions || []);
+  } catch { /* core offline */ }
+}
+
+for (const id of ["perm-clear-all-btn", "sp-perm-clear-all-btn"]) {
+  const btn = el(id);
+  if (btn) {
+    btn.addEventListener("click", () => permAction({ action: "clear" }));
+  }
+}
 
 const settingsSearch = el("settings-search");
 if (settingsSearch) {
@@ -2007,6 +2230,9 @@ function openTabContextMenu(e, tab) {
     ["Close tab", "Ctrl+W", () => closeTab(tab.id)],
     ["Reopen closed tab", "Ctrl+Shift+T", () => tabAction("reopen")],
   ];
+  if (!tab.sleeping) {
+    items.push(["Sleep tab", "", () => tabAction("sleep", { tab_id: tab.id })]);
+  }
   browserMenu.textContent = "";
   for (const [label, hint, action] of items) {
     const btn = document.createElement("button");
@@ -2113,7 +2339,72 @@ if (role === "popup" && queryParams.get("panel") === "tabsearch") {
   renderList();
   setTimeout(() => input.focus(), 60);
 }
-if (role === "popup") {
+/* Topbar tab context menu: the 46px topbar view cannot host an
+   in-view menu, so this runs in the core popup overlay instead.
+   Same actions as the sidebar tab menu. */
+if (role === "popup" && queryParams.get("panel") === "tabmenu") {
+  const tabId = queryParams.get("tab") || "";
+  const pinned = queryParams.get("pinned") === "1";
+  document.body.dataset.popup = "tabmenu";
+  const box = document.createElement("div");
+  box.className = "tabmenu-box";
+  document.body.appendChild(box);
+  const close = () => post("/api/tabmenu", { tab_id: tabId, open: false });
+  document.addEventListener("mousedown", (e) => {
+    if (!box.contains(e.target)) close();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") close();
+  });
+  let lastSig = "";
+  const renderMenu = () => {
+    const tab = tabData().tabs.find((t) => t.id === tabId);
+    const sig = tab
+      ? `${tab.id}:${tab.pinned}:${tab.sleeping}:${tab.title}:${tab.url}`
+      : "missing";
+    if (sig === lastSig && box.children.length) return;
+    lastSig = sig;
+    box.textContent = "";
+    if (!tab) {
+      const loading = document.createElement("div");
+      loading.className = "browser-menu-item";
+      loading.textContent = "Loading…";
+      box.appendChild(loading);
+      return;
+    }
+    const items = [
+      ["Duplicate tab", "", () => createTabOptimistic(tab.url, displayTitle(tab))],
+      [tab.pinned ? "Unpin tab" : "Pin tab", "", () => tabAction("pin", { tab_id: tab.id })],
+      ["Close tab", "Ctrl+W", () => closeTab(tab.id)],
+      ["Reopen closed tab", "Ctrl+Shift+T", () => tabAction("reopen")],
+    ];
+    if (!tab.sleeping) {
+      items.push(["Sleep tab", "", () => tabAction("sleep", { tab_id: tab.id })]);
+    }
+    for (const [label, shortcut, action] of items) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "browser-menu-item";
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = label;
+      item.appendChild(labelSpan);
+      if (shortcut) {
+        const hint = document.createElement("span");
+        hint.className = "menu-shortcut";
+        hint.textContent = shortcut;
+        item.appendChild(hint);
+      }
+      item.addEventListener("click", () => {
+        action();
+        close();
+      });
+      box.appendChild(item);
+    }
+  };
+  setInterval(renderMenu, 200);
+  renderMenu();
+}
+if (role === "popup" && queryParams.get("panel") !== "tabmenu") {
   const panel = queryParams.get("panel") === "menu" ? "menu" : "suggest";
   document.body.dataset.popup = panel;
   if (panel === "menu") {

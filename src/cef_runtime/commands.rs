@@ -176,7 +176,7 @@ fn load_in_tab(shell: &mut Shell, tab_id: &str, url: &str) {
     }
 }
 
-fn activate(shell: &mut Shell, tab_id: &str, workspace_id: &str, url: &str, load: bool) {
+fn activate(shell: &mut Shell, tab_id: &str, workspace_id: &str, url: &str, load: bool, zoom: f64) {
     // Clicking the already-active tab must be a complete no-op: no
     // visibility toggling, no reorder, no focus steal — all of which
     // looked/felt like a reload.
@@ -190,6 +190,11 @@ fn activate(shell: &mut Shell, tab_id: &str, workspace_id: &str, url: &str, load
     let created = shell.ensure_tab(tab_id, workspace_id, url);
     if load && !created {
         load_in_tab(shell, tab_id, url);
+    }
+    if created && zoom != 0.0 {
+        // Waking a slept tab: restore its persisted zoom before the
+        // view is shown, so show_tabs applies the right level.
+        shell.zoom.insert(tab_id.to_string(), zoom);
     }
     shell.active_tab = Some(tab_id.to_string());
     shell.show_tabs();
@@ -207,18 +212,41 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             super::layout::set_popup_visible(shell, "", false);
             shell.popup_kind.clear();
             shell.reveal = false;
-            activate(shell, tab_id, workspace_id, url, true);
+            activate(shell, tab_id, workspace_id, url, true, 0.0);
         }
         UiCommand::OpenTab {
             tab_id,
             workspace_id,
             url,
-        } => activate(shell, tab_id, workspace_id, url, true),
+        } => activate(shell, tab_id, workspace_id, url, true, 0.0),
         UiCommand::ActivateTab {
             tab_id,
             workspace_id,
             url,
-        } => activate(shell, tab_id, workspace_id, url, false),
+            zoom,
+        } => activate(shell, tab_id, workspace_id, url, false, *zoom),
+        UiCommand::SleepTab { tab_id } => {
+            // Never discard the visible tab or a split member; the
+            // core already filters these, but the shell is the last
+            // line of defence against sleeping what the user sees.
+            let is_visible = shell.active_tab.as_deref() == Some(tab_id.as_str())
+                || shell
+                    .split
+                    .as_ref()
+                    .is_some_and(|(a, b)| a == tab_id || b == tab_id);
+            if !is_visible {
+                shell.destroy_tab(tab_id);
+            }
+        }
+        UiCommand::TabMenu {
+            tab_id,
+            pinned,
+            x,
+            y,
+            open,
+        } => {
+            super::layout::set_tabmenu_visible(shell, tab_id, *pinned, *x, *y, *open);
+        }
         UiCommand::CloseTab {
             tab_id,
             activate: next,
@@ -300,6 +328,7 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                     "history",
                     "downloads",
                     "extensions",
+                    "permissions",
                 ]
                 .contains(&panel.as_str())
                 {
@@ -461,11 +490,13 @@ pub(crate) fn zoom_active(shell: &mut Shell, delta: f64) {
     } else {
         (shell.zoom.get(&tab_id).copied().unwrap_or(0.0) + delta).clamp(-3.0, 4.0)
     };
-    shell.zoom.insert(tab_id, level);
+    shell.zoom.insert(tab_id.clone(), level);
     crate::ipc::ZOOM_PERCENT.store(
         (100.0 * 1.2f64.powf(level)).round() as usize,
         std::sync::atomic::Ordering::Relaxed,
     );
+    // Persist the per-tab level so a slept or restarted tab keeps it.
+    crate::ipc::send_live_event(crate::ipc::LiveEvent::ZoomChanged { tab_id, level });
     if let Some(host) = shell.active_browser().and_then(|b| b.host()) {
         host.set_zoom_level(level);
     }

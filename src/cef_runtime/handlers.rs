@@ -30,7 +30,7 @@ use cef::{
 use directories::UserDirs;
 
 use crate::ipc::{
-    ADBLOCK_ENABLED, BLOCKED_COUNT, DOWNLOADS, DownloadEntry, FIND_RESULT, HTTPS_ONLY_ENABLED,
+    ADBLOCK_ENABLED, BLOCKED_COUNT, DOWNLOADS, DownloadEntry, FIND_RESULTS, HTTPS_ONLY_ENABLED,
     LiveEvent, PENDING_PERMISSION, STRIP_PARAMS_ENABLED, permission_decision, send_live_event,
     shared_privacy, site_allowlisted,
 };
@@ -71,7 +71,7 @@ wrap_client! {
             Some(VesperFocusHandler::new(self.tab_id.clone()))
         }
         fn find_handler(&self) -> Option<FindHandler> {
-            Some(VesperFindHandler::new())
+            Some(VesperFindHandler::new(self.tab_id.clone()))
         }
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(VesperPermissionHandler::new())
@@ -621,7 +621,9 @@ wrap_focus_handler! {
 // ---------------------------------------------------------------- find
 
 wrap_find_handler! {
-    struct VesperFindHandler {}
+    struct VesperFindHandler {
+        tab_id: String,
+    }
 
     impl FindHandler {
         fn on_find_result(
@@ -633,8 +635,10 @@ wrap_find_handler! {
             active_match_ordinal: ::std::os::raw::c_int,
             _final_update: ::std::os::raw::c_int,
         ) {
-            if let Ok(mut result) = FIND_RESULT.lock() {
-                *result = (count, active_match_ordinal);
+            // Per-tab results: the chrome shows the counts for the tab
+            // being viewed, not whichever tab searched last.
+            if let Ok(mut results) = FIND_RESULTS.lock() {
+                results.insert(self.tab_id.clone(), (count, active_match_ordinal));
             }
         }
     }

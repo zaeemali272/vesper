@@ -236,6 +236,14 @@ pub(crate) fn position_popup(shell: &Shell) {
             580
         };
         ((win.width - 238).max(0), 238, h)
+    } else if shell.popup_kind == "tabmenu" {
+        // Tab context menu: anchored at the cursor, clamped inside
+        // the window, same 238px width as the sidebar menu. Five
+        // rows (Duplicate / Pin / Close / Reopen / Sleep).
+        let width = 238;
+        let height = 5 * 36 + 10;
+        let x = shell.popup_x.clamp(8, (win.width - width - 8).max(8));
+        (x, width, height)
     } else {
         let x = side_w + 108;
         let h = if shell.popup_h > 0 {
@@ -249,12 +257,51 @@ pub(crate) fn position_popup(shell: &Shell) {
         x,
         y: if shell.popup_kind == "tabsearch" {
             top_h + 24
+        } else if shell.popup_kind == "tabmenu" {
+            // Anchored at the cursor (inside the 46px topbar), never
+            // above the top bar and never past the window bottom.
+            shell.popup_y.clamp(top_h, (win.height - height).max(top_h))
         } else {
             top_h
         },
         width,
         height: height.min((win.height - top_h).max(0)),
     }));
+}
+
+/// Open or close the topbar tab context menu. Unlike the other popup
+/// kinds it carries the tab id + pinned state in the URL, so the
+/// popup view can render the right actions without another round trip.
+pub(crate) fn set_tabmenu_visible(
+    shell: &mut Shell,
+    tab_id: &str,
+    pinned: bool,
+    x: i32,
+    y: i32,
+    open: bool,
+) {
+    if open {
+        shell.popup_kind = "tabmenu".to_string();
+        shell.popup_x = x;
+        shell.popup_y = y;
+        position_popup(shell);
+        if let Some(overlay) = &shell.popup_overlay {
+            overlay.set_visible(1);
+        }
+        if let Some(frame) = shell.popup_view.browser().and_then(|b| b.main_frame()) {
+            frame.load_url(Some(&CefString::from(
+                format!(
+                    "http://127.0.0.1:{}/?role=popup&panel=tabmenu&tab={}&pinned={}",
+                    super::CHROME_PORT,
+                    tab_id,
+                    if pinned { 1 } else { 0 }
+                )
+                .as_str(),
+            )));
+        }
+    } else if let Some(overlay) = &shell.popup_overlay {
+        overlay.set_visible(0);
+    }
 }
 
 pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
