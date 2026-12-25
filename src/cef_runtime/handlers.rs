@@ -754,8 +754,13 @@ fn install_permission_prompt(origin: String, label: String, callback: PendingCal
     }
 }
 
-fn permission_label(bits: u32) -> String {
-    // cef_media_access_permission_types_t / cef_permission_request_types_t
+/// Label for a media-access request (cef_media_access_permission_types_t):
+/// DEVICE_AUDIO_CAPTURE = 1<<0, DEVICE_VIDEO_CAPTURE = 1<<1,
+/// DESKTOP_AUDIO_CAPTURE = 1<<2, DESKTOP_VIDEO_CAPTURE = 1<<3. The old
+/// code read these bits through the generic-permission table, so a
+/// camera request was labelled "pan/tilt/zoom" and a desktop-capture
+/// request "location".
+fn media_permission_label(bits: u32) -> String {
     let mut parts = Vec::new();
     if bits & (1 << 0) != 0 {
         parts.push("microphone");
@@ -764,22 +769,63 @@ fn permission_label(bits: u32) -> String {
         parts.push("camera");
     }
     if bits & (1 << 2) != 0 {
-        parts.push("pan/tilt/zoom");
+        parts.push("desktop audio");
     }
     if bits & (1 << 3) != 0 {
-        parts.push("location");
-    }
-    if bits & (1 << 4) != 0 {
-        parts.push("notifications");
-    }
-    if bits & (1 << 5) != 0 {
-        parts.push("midi");
-    }
-    if bits & (1 << 6) != 0 {
-        parts.push("clipboard");
+        parts.push("desktop video");
     }
     if parts.is_empty() {
-        "a device permission".to_string()
+        "device access".to_string()
+    } else {
+        parts.join(" and ")
+    }
+}
+
+/// Label for a generic permission prompt (cef_permission_request_types_t,
+/// vendored in the cef-dll-sys headers). Labels are noun phrases that read
+/// naturally after "your" in the banner ("wants to use your location").
+/// The old code only decoded bits 0-6 of this table, so a geolocation
+/// prompt (bit 8) fell through to the nonsense "a device permission".
+fn permission_prompt_label(bits: u32) -> String {
+    const LABELS: &[(u32, &str)] = &[
+        (0, "augmented reality"),
+        (1, "camera pan/tilt/zoom"),
+        (2, "camera"),
+        (3, "captured surface control"),
+        (4, "clipboard"),
+        (5, "top-level storage access"),
+        (6, "disk quota"),
+        (7, "local fonts"),
+        (8, "location"),
+        (9, "hand tracking"),
+        (10, "identity provider"),
+        (11, "idle detection"),
+        (12, "microphone"),
+        (13, "MIDI"),
+        (14, "multiple downloads"),
+        (15, "notifications"),
+        (16, "keyboard lock"),
+        (17, "pointer lock"),
+        (18, "protected media identifier"),
+        (19, "protocol handler registration"),
+        (20, "storage access"),
+        (21, "virtual reality"),
+        (22, "web app installation"),
+        (23, "window management"),
+        (24, "file system access"),
+        (25, "local network access"),
+        (26, "local network"),
+        (27, "loopback network"),
+        (28, "sensors"),
+        (29, "ambient login"),
+    ];
+    let parts: Vec<&str> = LABELS
+        .iter()
+        .filter(|(bit, _)| bits & (1 << bit) != 0)
+        .map(|(_, label)| *label)
+        .collect();
+    if parts.is_empty() {
+        "device access".to_string()
     } else {
         parts.join(" and ")
     }
@@ -799,7 +845,7 @@ wrap_permission_handler! {
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else { return 0 };
             let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
-            let label = permission_label(requested_permissions);
+            let label = media_permission_label(requested_permissions);
             if let Some(allow) = permission_decision(&origin, &label) {
                 callback.cont(if allow { requested_permissions } else { 0 });
                 return 1;
@@ -822,7 +868,7 @@ wrap_permission_handler! {
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else { return 0 };
             let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
-            let label = permission_label(requested_permissions);
+            let label = permission_prompt_label(requested_permissions);
             if let Some(allow) = permission_decision(&origin, &label) {
                 callback.cont(if allow {
                     PermissionRequestResult::ACCEPT
@@ -977,7 +1023,10 @@ wrap_download_handler! {
                 &CefString::from(&item.suggested_file_name()).to_string(),
             );
             let pct = item.percent_complete();
-            let complete = item.is_complete() != 0;
+            // Percent 100 means every byte arrived even if CEF never
+            // fires a final completion update; without this the shelf
+            // sat at "Downloading … · 100%" forever.
+            let complete = item.is_complete() != 0 || pct >= 100;
             if let Ok(mut list) = DOWNLOADS.lock() {
                 if let Some(existing) = list
                     .iter_mut()
@@ -1492,5 +1541,33 @@ mod tests {
         let (outcome, denied) = queue.offer("https://overflow.example".into(), "camera".into(), 99);
         assert!(matches!(outcome, OfferOutcome::Denied));
         assert_eq!(denied, Some(99));
+    }
+
+    #[test]
+    fn media_label_uses_media_access_bits() {
+        // cef_media_access_permission_types_t: audio=1<<0, video=1<<1,
+        // desktop audio=1<<2, desktop video=1<<3. The old shared table
+        // mislabelled a camera request as "pan/tilt/zoom".
+        assert_eq!(media_permission_label(1), "microphone");
+        assert_eq!(media_permission_label(2), "camera");
+        assert_eq!(media_permission_label(3), "microphone and camera");
+        assert_eq!(media_permission_label(8), "desktop video");
+        assert_eq!(media_permission_label(0), "device access");
+    }
+
+    #[test]
+    fn prompt_label_decodes_generic_bits() {
+        // cef_permission_request_types_t: geolocation is bit 8, camera
+        // stream bit 2, notifications bit 15. The old table only read
+        // bits 0-6, so geolocation fell through to "a device permission".
+        assert_eq!(permission_prompt_label(1 << 8), "location");
+        assert_eq!(permission_prompt_label(1 << 2), "camera");
+        assert_eq!(permission_prompt_label(1 << 15), "notifications");
+        assert_eq!(
+            permission_prompt_label((1 << 12) | (1 << 2)),
+            "camera and microphone"
+        );
+        assert_eq!(permission_prompt_label(1 << 1), "camera pan/tilt/zoom");
+        assert_eq!(permission_prompt_label(0), "device access");
     }
 }

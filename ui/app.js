@@ -34,6 +34,14 @@ if (role === "corner") {
 }
 document.body.dataset.role = role;
 
+// Overlay roles float over the page: the page canvas itself must be
+// transparent, or the view's dark background shows through as square
+// corners and empty slabs below the rounded box (the browser menu's
+// square bottom-right corner and the suggestions slab were this).
+if (role === "popup" || role === "drawer") {
+  document.documentElement.style.background = "transparent";
+}
+
 /* Session token injected by the core into index.html. The core replaces
    every occurrence of the placeholder, including the variable name, so
    recover the token from the script text if the global is missing. */
@@ -90,6 +98,19 @@ const state = {
   drawerOpen: false,
   drawerPanel: "settings",
   bannerKind: null, // "permission" | "extension" | null — what the banner shows
+  // Topbar strip (banner/zoom chip) open state, to post suggest-expand
+  // only on transitions. Download shelf "Downloaded" display timer
+  // (0 = no completed download being shown) and last posted overlay
+  // sizes, so the popup role only re-posts when its content changes.
+  stripOpen: false,
+  shelfDoneAt: 0,
+  shelfDoneFor: "", // path (or file name) the shelf timer belongs to
+  shelfW: 0,
+  shelfH: 0,
+  menuH: 0,
+  suggestH: 0,
+  tabsearchH: 0,
+  drawerH: 0,
   themeMode: "dark",
   accent: "#8fd0a8",
   findOpen: false,
@@ -409,10 +430,14 @@ async function syncStats() {
       if (node.textContent !== findText) node.textContent = findText;
     });
     const zoomChip = el("zoom-chip");
+    const chipVisible = (data.zoom_percent || 100) !== 100;
     if (zoomChip) {
       const pct = data.zoom_percent || 100;
       zoomChip.textContent = `${pct}%`;
-      zoomChip.classList.toggle("hidden", pct === 100 || role === "drawer" || role === "topbar");
+      // The chip lives in the topbar strip: in the sidebar view it sat
+      // on top of the address bar. No topbar in vertical layout means
+      // no chip there (the zoom % is still in the browser menu).
+      zoomChip.classList.toggle("hidden", !chipVisible || role !== "topbar");
     }
     const zoomReset = el("zoom-reset");
     if (zoomReset) zoomReset.textContent = `${data.zoom_percent || 100}%`;
@@ -420,6 +445,14 @@ async function syncStats() {
       btn.textContent = `${data.zoom_percent || 100}%`;
     });
     const banner = el("permission-banner");
+    // The banner has exactly one home: the topbar strip (which grows to
+    // fit it). In vertical layout there is no topbar, so the sidebar
+    // view shows it with narrow CSS instead. Everywhere else (drawer,
+    // popup, newtab, settings, hover, corner) it stays hidden — in the
+    // 248px sidebar view it was clipped at the content boundary.
+    const topbarExists = document.body.dataset.layout !== "vertical";
+    const bannerHere = role === "topbar" || (role === "sidebar" && !topbarExists);
+    let bannerVisible = false;
     if (banner) {
       const pending = data.pending_permission;
       const pendingExt =
@@ -427,41 +460,94 @@ async function syncStats() {
         data.pending_extension_install.length > 0
           ? data.pending_extension_install
           : null;
-      if (Array.isArray(pending) && pending.length >= 2 && role !== "drawer") {
+      if (Array.isArray(pending) && pending.length >= 2 && bannerHere) {
         state.bannerKind = "permission";
         el("permission-text").textContent =
           `${pending[0]} wants to use your ${pending[1]}`;
         banner.classList.remove("hidden");
-        if (role === "topbar") post("/api/suggest-expand", { height: 108 });
-      } else if (pendingExt && role !== "drawer") {
+        bannerVisible = true;
+      } else if (pendingExt && bannerHere) {
         // Extension install awaiting confirmation: same banner, but the
         // decision goes to /api/extension-install, not /api/permission.
         state.bannerKind = "extension";
         el("permission-text").textContent =
           `A website wants to install extension ${pendingExt}`;
         banner.classList.remove("hidden");
-        if (role === "topbar") post("/api/suggest-expand", { height: 108 });
+        bannerVisible = true;
       } else {
         state.bannerKind = null;
-        if (!banner.classList.contains("hidden") && role === "topbar") {
-          post("/api/suggest-expand", { height: 0 });
-        }
         banner.classList.add("hidden");
+      }
+    }
+    // One strip expand for banner or chip (the topbar view grows by
+    // 108px and the banner/chip sit in the strip, never over the page).
+    if (role === "topbar") {
+      const wantStrip = bannerVisible || chipVisible;
+      if (wantStrip !== state.stripOpen) {
+        state.stripOpen = wantStrip;
+        post("/api/suggest-expand", { height: wantStrip ? 108 : 0 });
       }
     }
     const shelf = el("download-shelf");
     if (shelf) {
       const active = state.downloads.find((d) => !d.complete);
       const recent = state.downloads[0];
-      if (active && role !== "drawer" && role !== "topbar") {
-        shelf.textContent = `Downloading ${active.file_name} · ${Math.max(0, Math.min(100, active.percent || 0))}%`;
-        shelf.classList.remove("hidden");
-      } else if (recent?.complete && shelf.dataset.doneFor !== recent.path && role !== "drawer" && role !== "topbar") {
-        shelf.textContent = `Downloaded ${recent.file_name}`;
-        shelf.dataset.doneFor = recent.path;
-        shelf.classList.remove("hidden");
-        setTimeout(() => shelf.classList.add("hidden"), 6000);
-      } else if (!active) {
+      let shelfVisible = false;
+      if (active) {
+        shelfVisible = true;
+        state.shelfDoneAt = 0;
+        state.shelfDoneFor = "";
+      } else if (recent?.complete) {
+        // A fast download can start and finish between polls, so no
+        // poll ever sees it active: key the 6s "Downloaded" window to
+        // the download itself, or a second download never shows.
+        const key = recent.path || recent.file_name;
+        if (state.shelfDoneFor !== key) {
+          state.shelfDoneFor = key;
+          state.shelfDoneAt = Date.now();
+        }
+        shelfVisible = Date.now() - state.shelfDoneAt < 6000;
+      }
+      if (role === "sidebar" || role === "topbar") {
+        // The shelf is a floating overlay (bottom-right pill), not an
+        // in-view element: in-view it rendered twice (sidebar + content
+        // views) and covered tab-menu rows in the popup view. Re-post
+        // every poll: the core ignores the open while a menu is up (and
+        // the shelf comes back when the menu closes) and ignores the
+        // close while another kind is showing.
+        shelf.classList.add("hidden");
+        if (shelfVisible) {
+          post("/api/popup", { kind: "shelf", open: true, height: 40, width: 320 });
+        } else {
+          post("/api/popup", { kind: "shelf", open: false });
+        }
+      } else if (role === "popup" && queryParams.get("panel") === "shelf") {
+        // Popup role: fill the overlay with the pill and size the
+        // overlay to the text.
+        if (active) {
+          shelf.textContent = `Downloading ${active.file_name} · ${Math.max(0, Math.min(100, active.percent || 0))}%`;
+        } else if (recent?.complete) {
+          shelf.textContent = `Downloaded ${recent.file_name}`;
+        }
+        shelf.classList.toggle("hidden", !shelfVisible);
+        if (shelfVisible) {
+          // Measure the pill's natural size: it fills the overlay
+          // (inset:0), so size it to content first, read, then restore.
+          const prevWidth = shelf.style.width;
+          const prevHeight = shelf.style.height;
+          shelf.style.width = "max-content";
+          shelf.style.height = "auto";
+          const w = Math.min(shelf.offsetWidth + 2, 560);
+          const h = Math.min(shelf.offsetHeight + 2, 80);
+          shelf.style.width = prevWidth;
+          shelf.style.height = prevHeight;
+          if (w !== state.shelfW || h !== state.shelfH) {
+            state.shelfW = w;
+            state.shelfH = h;
+            post("/api/popup", { kind: "shelf", open: true, height: h, width: w });
+          }
+        }
+      } else {
         shelf.classList.add("hidden");
       }
     }
@@ -809,6 +895,7 @@ function renderTabs() {
       li.title = `${displayTitle(tab)}\n${tab.url}`;
       li.tabIndex = 0;
       li.dataset.focusKey = `tab:${tab.id}`;
+      li.dataset.tabId = tab.id;
       li.appendChild(faviconNode(tab.url, displayTitle(tab), loadingSet.has(tab.id)));
       const title = document.createElement("span");
       title.className = "tab-title";
@@ -852,7 +939,6 @@ function renderTabs() {
         e.preventDefault();
         closeTab(tab.id);
       });
-      li.addEventListener("contextmenu", (e) => openTabContextMenu(e, tab));
       return li;
     }));
 
@@ -865,6 +951,7 @@ function renderTabs() {
         + (inSplit(tab.id) ? " in-split" : "");
       btn.title = `${displayTitle(tab)}\n${tab.url}`;
       btn.dataset.focusKey = `tab-top:${tab.id}`;
+      btn.dataset.tabId = tab.id;
       btn.appendChild(faviconNode(tab.url, displayTitle(tab), loadingSet.has(tab.id)));
       const title = document.createElement("span");
       title.className = "tab-title";
@@ -895,18 +982,6 @@ function renderTabs() {
         if (e.button !== 1) return;
         e.preventDefault();
         closeTab(tab.id);
-      });
-      // The 46px topbar view cannot host an in-view menu, so the
-      // context menu floats in the core popup overlay instead.
-      btn.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        post("/api/tabmenu", {
-          tab_id: tab.id,
-          pinned: !!tab.pinned,
-          x: e.clientX,
-          y: e.clientY,
-          open: true,
-        });
       });
       return btn;
     }));
@@ -1051,6 +1126,47 @@ function showDrawerPanel(panel) {
     panelEl.classList.add("panel-enter");
   }
   syncStats();
+  syncDrawerHeight();
+}
+
+// Content height of a flex column: sum the visible children's heights
+// plus padding and gaps. (Reading scrollHeight on the flex-stretched
+// drawer under-measures: the body's flex-basis:0% collapses it, so a
+// tall panel measured short and its last row was cut off.)
+function measureContentHeight(el) {
+  const cs = getComputedStyle(el);
+  const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+  const gap = parseFloat(cs.rowGap) || 0;
+  let h = padY;
+  let first = true;
+  for (const child of el.children) {
+    if (child.classList.contains("hidden")) continue;
+    const ch = child.offsetHeight;
+    if (ch === 0) continue;
+    if (!first) h += gap;
+    h += ch;
+    first = false;
+  }
+  return h;
+}
+
+// Size the drawer overlay to its content: a short panel ("No bookmarks
+// yet") must not leave a tall empty drawer behind. Post only when it
+// moved by more than 2px to avoid a resize loop. Only post when the
+// core says the drawer is open: the drawer view runs at startup too,
+// and an unconditional post here opened the drawer on every launch
+// (and re-opened it after every close).
+function syncDrawerHeight() {
+  if (role !== "drawer" || !drawerEl) return;
+  if (!state.statsLoaded || !state.drawerOpen) return;
+  const tabs = drawerEl.querySelector(".drawer-tabs");
+  const panel = drawerEl.querySelector(".drawer-body:not(.hidden)");
+  if (!tabs || !panel) return;
+  const h = tabs.offsetHeight + measureContentHeight(panel) + 2;
+  if (Math.abs(h - state.drawerH) > 2) {
+    state.drawerH = h;
+    post("/api/drawer", { open: true, panel: state.drawerPanel, height: h });
+  }
 }
 
 function openDrawer(panel) {
@@ -1317,7 +1433,11 @@ function currentSiteHost() {
   const tab = activeTab();
   const url = state.liveUrl || (tab ? tab.url : "");
   const host = hostOf(url);
-  if (!host || host === "127.0.0.1" || host === "localhost") return "";
+  // Only the chrome UI itself (served from the chrome origin) has no
+  // site; a website on 127.0.0.1 is a real site. The old blanket
+  // 127.0.0.1/localhost exclusion made the adblock panel say "No site"
+  // on every local page.
+  if (!host || url.startsWith(location.origin)) return "";
   return host.toLowerCase();
 }
 
@@ -1598,8 +1718,13 @@ if (role === "hover" || role === "corner") {
   if (role === "drawer") {
     const panel = queryParams.get("panel");
     showDrawerPanel(
-      ["settings", "adblock", "bookmarks", "history", "downloads", "extensions"].includes(panel) ? panel : "settings",
+      ["settings", "adblock", "bookmarks", "history", "downloads", "extensions", "permissions"].includes(panel) ? panel : "settings",
     );
+  }
+  if (role === "settings") {
+    // The Site Permissions section never loaded: loadPermissions() was
+    // only called when the drawer panel switched to it.
+    loadPermissions();
   }
 
   /* ---------------- polling ---------------- */
@@ -1609,6 +1734,7 @@ if (role === "hover" || role === "corner") {
   }
   async function pollStats() {
     await syncStats();
+    if (role === "drawer") syncDrawerHeight();
     const busy = state.loadingTabs.size > 0 || state.optimisticLoading.size > 0;
     setTimeout(pollStats, busy ? 500 : 2000);
   }
@@ -1909,8 +2035,25 @@ function attachSuggestions(prefix) {
   const syncPopup = () => {
     if (!floating) return;
     post("/api/suggest-query", { query: input.value, active });
+    if (!items.length) {
+      if (popupOpen) {
+        popupOpen = false;
+        post("/api/popup", { kind: "suggest", open: false });
+      }
+      return;
+    }
     popupOpen = true;
-    post("/api/popup", { kind: "suggest", open: true, height: items.length * 68 + 12 });
+    // Anchor under the URL form: the topbar view spans the window, so
+    // its rect is already window coordinates. Rows are ~50px tall (the
+    // old 68px guess left a dead slab below the list).
+    const rect = form.getBoundingClientRect();
+    post("/api/popup", {
+      kind: "suggest",
+      open: true,
+      height: items.length * 51 + 11,
+      x: Math.round(rect.left),
+      width: Math.round(rect.width),
+    });
   };
   const close = () => {
     box.classList.add("hidden");
@@ -1932,12 +2075,15 @@ function attachSuggestions(prefix) {
     const matches = suggestionMatches(query);
     box.textContent = "";
     items = [];
-    if (!query.trim() || !matches.length) { close(); return; }
+    if (!query.trim()) { close(); return; }
     const first = {
       title: query.trim(),
       url: normalizeUrl(query),
       kind: /\s/.test(query.trim()) || !query.includes(".") ? "Search" : "Go",
     };
+    // Always offer the typed query itself (Search/Go), even with no
+    // matching history or bookmarks — otherwise the sidebar dropdown
+    // never opened and the topbar overlay opened as an empty slab.
     items = [first, ...matches];
     active = 0;
     items.forEach((item, i) => {
@@ -2037,7 +2183,12 @@ el("permission-block")?.addEventListener("click", () => {
 });
 el("permission-dismiss")?.addEventListener("click", dismissPermission);
 el("zoom-chip")?.addEventListener("click", () => post("/api/zoom", { level: 0 }));
-el("download-shelf")?.addEventListener("click", () => openDrawer("downloads"));
+el("download-shelf")?.addEventListener("click", () => {
+  // In the popup role the shelf is the overlay itself: close it first,
+  // then open the downloads drawer underneath.
+  if (role === "popup") post("/api/popup", { kind: "shelf", open: false });
+  openDrawer("downloads");
+});
 if (role === "newtab") {
   el("newtab-search-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -2209,6 +2360,17 @@ function toggleBrowserMenu() {
     browserMenu.appendChild(btn);
   }
   browserMenu.classList.remove("hidden");
+  if (role === "popup") {
+    // Size the overlay to the menu's own height: the old fixed 580px
+    // guess was a few px short, so the last row was cut and a
+    // scrollbar appeared. Re-posting the same kind only re-positions
+    // the overlay (no reload), so this corrects itself once.
+    const h = browserMenu.scrollHeight + 2;
+    if (h !== state.menuH) {
+      state.menuH = h;
+      post("/api/popup", { kind: "menu", open: true, height: h });
+    }
+  }
 }
 function openBrowserMenu() {
   if (role === "topbar") {
@@ -2217,13 +2379,24 @@ function openBrowserMenu() {
     toggleBrowserMenu();
   }
 }
-/* Tab context menu (sidebar tabs only): Duplicate / Pin / Close / Reopen.
-   Reuses the three-dot menu element and its outside-click/Esc close.
-   Topbar tabs have no context menu yet — the 46px topbar view needs the
-   core popup overlay for a menu there (see audit report). */
+/* Tab context menu (sidebar tabs): Duplicate / Pin / Close / Reopen / Sleep.
+   In the collapsed rail the 44px sidebar view cannot host an in-view
+   menu, so it goes through the core popup overlay like the topbar tabs. */
 function openTabContextMenu(e, tab) {
   e.preventDefault();
   if (role === "topbar" || !browserMenu) return;
+  if (document.body.dataset.layout === "collapsed") {
+    // The sidebar view sits below the 46px topbar, so shift the cursor
+    // y into window coordinates; the core clamps the menu in-bounds.
+    post("/api/tabmenu", {
+      tab_id: tab.id,
+      pinned: !!tab.pinned,
+      x: e.clientX,
+      y: e.clientY + 46,
+      open: true,
+    });
+    return;
+  }
   const items = [
     ["Duplicate tab", "", () => createTabOptimistic(tab.url, displayTitle(tab))],
     [tab.pinned ? "Unpin tab" : "Pin tab", "", () => tabAction("pin", { tab_id: tab.id })],
@@ -2270,6 +2443,31 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeBrowserMenu();
+});
+
+// Delegated tab context menus: attached once to the containers, so a
+// right-click landing during a tab-list re-render still opens the menu
+// instead of the native CEF menu (the old per-element listeners could
+// miss it while renderList rebuilt the buttons).
+el("tab-list")?.addEventListener("contextmenu", (e) => {
+  const node = e.target.closest("[data-tab-id]");
+  if (!node) return;
+  const tab = tabData().tabs.find((t) => t.id === node.dataset.tabId);
+  if (tab) openTabContextMenu(e, tab);
+});
+el("topbar-tabs")?.addEventListener("contextmenu", (e) => {
+  const node = e.target.closest("[data-tab-id]");
+  if (!node) return;
+  const tab = tabData().tabs.find((t) => t.id === node.dataset.tabId);
+  if (!tab) return;
+  e.preventDefault();
+  post("/api/tabmenu", {
+    tab_id: tab.id,
+    pinned: !!tab.pinned,
+    x: e.clientX,
+    y: e.clientY,
+    open: true,
+  });
 });
 
 /* Floating popup overlay: menu + suggestions over the page. */
@@ -2320,6 +2518,17 @@ if (role === "popup" && queryParams.get("panel") === "tabsearch") {
       empty.className = "newtab-empty";
       empty.textContent = "No matching tabs.";
       list.appendChild(empty);
+    }
+    // Size the overlay to the content (capped at 440; the list scrolls
+    // past that). The box fills the overlay (inset:0), so its
+    // scrollHeight is the view height, not the content height — sum
+    // the rows instead. The old fixed 440 left ~210px of dead space
+    // under a short list.
+    const rowsH = [...list.children].reduce((sum, el) => sum + el.offsetHeight, 0);
+    const h = Math.min(input.offsetHeight + 10 + rowsH + 24 + 2, 440);
+    if (h !== state.tabsearchH) {
+      state.tabsearchH = h;
+      post("/api/popup", { kind: "tabsearch", open: true, height: h });
     }
     return tabs;
   };
@@ -2404,7 +2613,7 @@ if (role === "popup" && queryParams.get("panel") === "tabmenu") {
   setInterval(renderMenu, 200);
   renderMenu();
 }
-if (role === "popup" && queryParams.get("panel") !== "tabmenu") {
+if (role === "popup" && (queryParams.get("panel") === "menu" || queryParams.get("panel") === "suggest")) {
   const panel = queryParams.get("panel") === "menu" ? "menu" : "suggest";
   document.body.dataset.popup = panel;
   if (panel === "menu") {
@@ -2425,7 +2634,12 @@ if (role === "popup" && queryParams.get("panel") !== "tabmenu") {
         lastSig = sig;
         const matches = suggestionMatches(query);
         box.textContent = "";
-        if (!query.trim() || !matches.length) return;
+        // No query, or nothing to offer: close the overlay instead of
+        // leaving a large empty dark rectangle over the page.
+        if (!query.trim()) {
+          post("/api/popup", { kind: "suggest", open: false });
+          return;
+        }
         const items = [{
           title: query.trim(),
           url: normalizeUrl(query),
@@ -2456,6 +2670,13 @@ if (role === "popup" && queryParams.get("panel") !== "tabmenu") {
           });
           box.appendChild(btn);
         });
+        // Size the overlay to the list: the opener's row-height guess
+        // left a dead slab below the rounded box.
+        const h = box.scrollHeight + 2;
+        if (h !== state.suggestH) {
+          state.suggestH = h;
+          post("/api/popup", { kind: "suggest", open: true, height: h });
+        }
       } catch { /* core offline */ }
     };
     setInterval(renderPopupSuggest, 150);
@@ -2464,6 +2685,14 @@ if (role === "popup" && queryParams.get("panel") !== "tabmenu") {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") post("/api/popup", { kind: panel, open: false });
   });
+}
+if (role === "popup" && queryParams.get("panel") === "shelf") {
+  // Download shelf overlay: the pill fills the overlay (styled by
+  // body[data-popup="shelf"] CSS); syncStats fills its text and sizes
+  // the overlay to the text. Fill immediately — the stats poll can be
+  // up to 2s away and the pill would open empty.
+  document.body.dataset.popup = "shelf";
+  syncStats();
 }
 
 document.querySelectorAll("[data-qa]").forEach((btn) => {

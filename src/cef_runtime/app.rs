@@ -142,6 +142,8 @@ wrap_window_delegate! {
                 popup_h: 0,
                 popup_x: 0,
                 popup_y: 0,
+                popup_w: 0,
+                drawer_h: 0,
                 hover_sidebar_overlay,
                 hover_topbar_overlay,
                 corner_buttons,

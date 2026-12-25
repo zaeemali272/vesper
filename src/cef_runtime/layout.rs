@@ -207,7 +207,10 @@ pub(crate) fn position_drawer(shell: &Shell) {
     // Clamp to the window itself: the old forced 200px minimums made the
     // overlay overflow on tiny windows.
     let width = DRAWER_OVERLAY_W.min((win.width - x).max(0));
-    let height = DRAWER_OVERLAY_H.min(win.height).max(0);
+    // Size to the content the drawer measured (0 = the 500px
+    // default); a short panel like "No bookmarks yet" must not
+    // leave a tall empty drawer behind.
+    let height = drawer_overlay_height(shell.drawer_h, win.height);
     let y = (win.height - height).max(0);
     overlay.set_bounds(Some(&Rect {
         x,
@@ -226,10 +229,19 @@ pub(crate) fn position_popup(shell: &Shell) {
     let win = shell.window.bounds();
     let (x, width, height) = if shell.popup_kind == "tabsearch" {
         let width = 560.min((win.width - 32).max(200));
-        ((win.width - width).max(0) / 2, width, 440)
+        // Honour the height the chrome measured (default 440); a short
+        // list sizes down instead of leaving dead space below it.
+        let h = if shell.popup_h > 0 {
+            shell.popup_h.clamp(0, 440)
+        } else {
+            440
+        };
+        ((win.width - width).max(0) / 2, width, h)
     } else if shell.popup_kind == "menu" {
-        // Honour the height the chrome asked for (default 580, enough
-        // for the full 18-item menu); the old fixed 452px scrolled it.
+        // Honour the height the chrome asked for. The chrome posts
+        // 580 first (a rough guess), then the popup view measures its
+        // own content and re-posts the exact height; the no-reload
+        // guard in set_popup_visible makes the correction cheap.
         let h = if shell.popup_h > 0 {
             shell.popup_h
         } else {
@@ -244,14 +256,32 @@ pub(crate) fn position_popup(shell: &Shell) {
         let height = 5 * 36 + 10;
         let x = shell.popup_x.clamp(8, (win.width - width - 8).max(8));
         (x, width, height)
+    } else if shell.popup_kind == "shelf" {
+        // Download shelf: a small pill anchored bottom-right of the
+        // window, sized to its text by the chrome (self-measured).
+        let width = shell.popup_w.clamp(200, 560);
+        let height = shell.popup_h.clamp(30, 80);
+        ((win.width - width - 14).max(8), width, height)
     } else {
-        let x = side_w + 108;
+        // Address-bar suggestions: anchor under the URL form the
+        // chrome measured (posted x/width); fall back to the old
+        // left-of-window placement when nothing was posted.
+        let x = if shell.popup_x > 0 {
+            shell.popup_x
+        } else {
+            side_w + 108
+        };
         let h = if shell.popup_h > 0 {
             shell.popup_h
         } else {
             120
         };
-        (x, (win.width - x - 60).clamp(280, 980), h)
+        let width = if shell.popup_w > 0 {
+            shell.popup_w.clamp(280, 980)
+        } else {
+            (win.width - x - 60).clamp(280, 980)
+        };
+        (x, width, h)
     };
     overlay.set_bounds(Some(&Rect {
         x,
@@ -261,12 +291,26 @@ pub(crate) fn position_popup(shell: &Shell) {
             // Anchored at the cursor (inside the 46px topbar), never
             // above the top bar and never past the window bottom.
             shell.popup_y.clamp(top_h, (win.height - height).max(top_h))
+        } else if shell.popup_kind == "shelf" {
+            // Bottom-right pill, 14px clear of the window edges.
+            (win.height - height - 14).max(top_h)
         } else {
             top_h
         },
         width,
         height: height.min((win.height - top_h).max(0)),
     }));
+}
+
+/// Drawer height from the content measurement the drawer view
+/// posted (0 = not measured yet). A short panel sizes down to its
+/// content instead of leaving a tall empty drawer; never smaller
+/// than a usable panel and never taller than the window.
+pub(crate) fn drawer_overlay_height(measured: i32, win_height: i32) -> i32 {
+    if measured <= 0 {
+        return DRAWER_OVERLAY_H.min(win_height).max(0);
+    }
+    measured.clamp(200, DRAWER_OVERLAY_H).min(win_height).max(0)
 }
 
 /// Open or close the topbar tab context menu. Unlike the other popup
@@ -306,6 +350,12 @@ pub(crate) fn set_tabmenu_visible(
 
 pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
     if open {
+        // Re-posting the already-open kind (the chrome re-posts the
+        // popup to correct its self-measured height) only re-positions
+        // the overlay. Reloading the popup view on every post — the old
+        // behaviour — rebuilt the menu on every keystroke while typing
+        // in the address bar and looped the self-measure post.
+        let already_open = shell.popup_kind == kind;
         shell.popup_kind = kind.to_string();
         position_popup(shell);
         if let Some(overlay) = &shell.popup_overlay {
@@ -316,7 +366,9 @@ pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
             let top_v: View = (&shell.topbar_view).into();
             top_v.request_focus();
         }
-        if let Some(frame) = shell.popup_view.browser().and_then(|b| b.main_frame()) {
+        if !already_open
+            && let Some(frame) = shell.popup_view.browser().and_then(|b| b.main_frame())
+        {
             frame.load_url(Some(&CefString::from(
                 format!(
                     "http://127.0.0.1:{}/?role=popup&panel={kind}",
@@ -596,5 +648,24 @@ fn position_corners(shell: &Shell, top_h: i32, side_w: i32, borderless: bool) {
             }));
             overlay.set_visible(if borderless { 0 } else { 1 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawer_height_uses_measured_content() {
+        // A short panel sizes down; the 500px default only applies
+        // when nothing was measured yet.
+        assert_eq!(drawer_overlay_height(0, 860), 500);
+        assert_eq!(drawer_overlay_height(300, 860), 300);
+        assert_eq!(drawer_overlay_height(480, 860), 480);
+        // Never smaller than a usable panel, never taller than the
+        // window or the 500px cap.
+        assert_eq!(drawer_overlay_height(80, 860), 200);
+        assert_eq!(drawer_overlay_height(900, 860), 500);
+        assert_eq!(drawer_overlay_height(600, 400), 400);
     }
 }

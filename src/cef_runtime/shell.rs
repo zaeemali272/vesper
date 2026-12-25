@@ -50,6 +50,14 @@ pub(crate) struct Shell {
     /// topbar tab menu has no in-view element to position from).
     pub popup_x: i32,
     pub popup_y: i32,
+    /// Width posted by the chrome for popups that size themselves
+    /// (address-bar suggestions anchor under the URL form; the
+    /// download shelf sizes to its text). 0 = let layout decide.
+    pub popup_w: i32,
+    /// Height the drawer view measured for its content (0 = the
+    /// 500px default). The drawer sizes to its panel instead of
+    /// always opening at full height with dead space below.
+    pub drawer_h: i32,
     /// Invisible 5px edge overlays that catch hover when auto-hide has
     /// hidden the sidebar/topbar completely (0px — no squished strip).
     pub hover_sidebar_overlay: Option<OverlayController>,

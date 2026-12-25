@@ -350,6 +350,8 @@ pub enum UiCommand {
         open: bool,
         /// Which drawer panel to show: settings|bookmarks|history|downloads.
         panel: String,
+        /// Height the drawer view measured for its content (0 = default).
+        height: i32,
     },
     /// Grow the top bar view so the address-bar suggestions dropdown
     /// fits (the view is only 46px tall; the dropdown would clip).
@@ -363,6 +365,11 @@ pub enum UiCommand {
         kind: String,
         open: bool,
         height: i32,
+        /// Anchor/width the chrome measured (suggestions under the URL
+        /// form, shelf sized to its text). 0 = let layout decide.
+        x: i32,
+        y: i32,
+        width: i32,
     },
     NavAction(String),
     Zoom(f64),
@@ -668,6 +675,8 @@ struct DrawerRequest {
     open: bool,
     #[serde(default)]
     panel: String,
+    #[serde(default)]
+    height: i32,
 }
 
 fn split_command(state: &BrowserState) -> UiCommand {
@@ -1111,6 +1120,7 @@ pub fn dispatch_request(
                 UiCommand::DrawerExpand {
                     open: req.open,
                     panel: req.panel.clone(),
+                    height: req.height,
                 },
             );
             json_ok(r#"{"ok":true}"#.into())
@@ -1203,6 +1213,17 @@ pub fn dispatch_request(
                     }
                     _ => return bad_request(),
                 }
+                // The live URL shown in the address bar comes from
+                // LIVE_PAGE_INFO, which CEF only refreshes when a page
+                // navigates. Switching tabs never navigates, so without
+                // this the bar kept showing the previous tab's URL (and
+                // the adblock panel read the wrong site). Refresh it
+                // from the newly active tab's stored URL/title here.
+                if let Some(tab) = state.active_tab()
+                    && let Ok(mut info) = LIVE_PAGE_INFO.lock()
+                {
+                    *info = (tab.url.clone(), tab.title.clone());
+                }
                 persist_session(ctx, &state);
             }
             ctx.bump();
@@ -1236,6 +1257,12 @@ pub fn dispatch_request(
                 open: bool,
                 #[serde(default)]
                 height: i32,
+                #[serde(default)]
+                x: i32,
+                #[serde(default)]
+                y: i32,
+                #[serde(default)]
+                width: i32,
             }
             let Ok(req) = serde_json::from_str::<PopupRequest>(body) else {
                 return bad_request();
@@ -1246,6 +1273,9 @@ pub fn dispatch_request(
                     kind: req.kind,
                     open: req.open,
                     height: req.height.clamp(0, 640),
+                    x: req.x,
+                    y: req.y,
+                    width: req.width,
                 },
             );
             json_ok("{}".into())
@@ -1957,6 +1987,9 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                             kind: "tabsearch".into(),
                             open: true,
                             height: 440,
+                            x: 0,
+                            y: 0,
+                            width: 0,
                         });
                     }
                     "bookmark" => {
@@ -1970,12 +2003,14 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                         commands.push(UiCommand::DrawerExpand {
                             open: true,
                             panel: panel.into(),
+                            height: 0,
                         });
                     }
                     "open-settings" => {
                         commands.push(UiCommand::DrawerExpand {
                             open: true,
                             panel: "settings".into(),
+                            height: 0,
                         });
                     }
                     "toggle-split" => {

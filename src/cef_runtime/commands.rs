@@ -312,8 +312,15 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                 apply_layout(shell);
             }
         }
-        UiCommand::DrawerExpand { open, panel } => {
+        UiCommand::DrawerExpand {
+            open,
+            panel,
+            height,
+        } => {
             shell.drawer_open = *open;
+            if *height > 0 {
+                shell.drawer_h = *height;
+            }
             apply_layout(shell);
             set_drawer_visible(shell, *open);
             if *open {
@@ -353,11 +360,37 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
                 apply_layout(shell);
             }
         }
-        UiCommand::Popup { kind, open, height } => {
-            shell.popup_h = *height;
-            super::layout::set_popup_visible(shell, kind, *open);
-            if !open {
-                shell.popup_kind.clear();
+        UiCommand::Popup {
+            kind,
+            open,
+            height,
+            x,
+            y,
+            width,
+        } => {
+            if *open {
+                // A state-driven pill (the download shelf) must never
+                // steal the overlay from a menu the user is using; the
+                // chrome re-posts on its next poll once the menu closes.
+                let interactive_open = matches!(
+                    shell.popup_kind.as_str(),
+                    "menu" | "tabsearch" | "suggest" | "tabmenu"
+                );
+                if kind == "shelf" && interactive_open {
+                    return;
+                }
+                shell.popup_h = *height;
+                shell.popup_x = *x;
+                shell.popup_y = *y;
+                shell.popup_w = *width;
+                super::layout::set_popup_visible(shell, kind, true);
+            } else {
+                // Closing a kind that isn't open must not clear
+                // whatever is actually showing.
+                if kind.is_empty() || shell.popup_kind == *kind {
+                    super::layout::set_popup_visible(shell, kind, false);
+                    shell.popup_kind.clear();
+                }
             }
         }
         UiCommand::PermissionDecision { allow } => {
