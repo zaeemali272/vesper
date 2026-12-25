@@ -50,8 +50,17 @@ pub(crate) struct Shell {
     /// background this colour so its rounded corners blend with the
     /// page beneath — windowed CEF surfaces are opaque, so a
     /// transparent page background shows Blink's dark canvas instead
-    /// of the page. `None` = sampling failed; keep transparent.
+    /// of the page. When sampling is unavailable (Wayland) the theme
+    /// background is used instead — see `sample_overlay_bg`.
     pub popup_bg: Option<String>,
+    /// Which prompt the open permission card is showing: the pending
+    /// permission (origin, label) and/or extension-install id
+    /// snapshotted when the card opened. Closing the card denies
+    /// exactly these — the identity guard in `set_popup_visible`
+    /// keeps an already-answered prompt (or the next queued one)
+    /// from being denied by mistake.
+    pub permission_prompt: Option<(String, String)>,
+    pub permission_ext_install: Option<String>,
     /// Same, for the drawer overlay (sampled at its top-left corner).
     pub drawer_bg: Option<String>,
     pub popup_h: i32,

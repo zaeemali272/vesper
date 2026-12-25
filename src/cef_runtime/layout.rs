@@ -331,6 +331,19 @@ fn suggest_view_rect(
     float_view_rect(panel_x, panel_y, panel_w, panel_h.min(max_h), win_w, win_h)
 }
 
+/// Permission prompt: a floating card centred under the topbar, over
+/// the page — Chrome-style. It must NOT push the page down: the old
+/// strip/pill grew the topbar view and moved the content (Rounds 6–7
+/// only measured its height). The card's width/height are the ones
+/// the chrome measured for its text; clamped to the window so a long
+/// origin/label wraps inside the card instead of running off an edge.
+fn permission_view_rect(win_w: i32, win_h: i32, top_h: i32, panel_w: i32, panel_h: i32) -> Rect {
+    let panel_x = ((win_w - panel_w).max(0) / 2).max(POPUP_EDGE);
+    let panel_y = top_h + POPUP_SHADOW;
+    let max_h = (win_h - panel_y - POPUP_EDGE - POPUP_SHADOW).max(0);
+    float_view_rect(panel_x, panel_y, panel_w, panel_h.min(max_h), win_w, win_h)
+}
+
 /// Drawer: panel 10px clear of the sidebar/rail on the left and 10px
 /// off the bottom (view edges), bottom-anchored as before. `content_h`
 /// is the measured panel height (see `drawer_overlay_height`); clamped
@@ -369,8 +382,19 @@ pub(crate) fn position_drawer(shell: &Shell) -> Option<cef::Rect> {
 /// pixels inside the rounded-corner cutout, so the overlay page can
 /// paint its background that colour and its corners blend with the
 /// page. Must run while the overlay is still hidden (the pixel is the
-/// page, not the overlay). Returns the `#rrggbb` string, or `None`
-/// when sampling is unavailable.
+/// page, not the overlay).
+///
+/// When sampling is unavailable — no X11 display, e.g. Wayland
+/// without XWayland — it falls back to the theme background
+/// (`fallback_argb`, the shell's `frame_bg`) instead of returning
+/// nothing. The old `None` path left the overlay page transparent,
+/// so Blink painted its dark canvas and the corners read as square
+/// dark blocks on a light page. The theme colour is only a guess
+/// about the page (right for dark pages and Vesper's own pages, wrong
+/// on a light page in dark theme), but it is never worse than the
+/// dark canvas, and the geometry + shadow + border still make the
+/// panel read as a floating rounded card. The failure is logged once
+/// per process so it is diagnosable instead of silent.
 ///
 /// Honest scope note: this is colour-matching, not transparency —
 /// windowed CEF surfaces are opaque, so the page never literally
@@ -380,15 +404,29 @@ pub(crate) fn position_drawer(shell: &Shell) -> Option<cef::Rect> {
 /// the view (`POPUP_SHADOW`) with a real drop shadow, and the panel
 /// has a visible border and 16px radius. On a busy image background
 /// a single sampled colour can still be a shade off at one corner.
-fn sample_overlay_bg(rect: &cef::Rect) -> Option<String> {
+fn sample_overlay_bg(rect: &cef::Rect, fallback_argb: u32) -> String {
     // A few px inside the overlay's top-left corner, on the page
     // rather than in the 8px content inset gap next to the sidebar
     // (which is dark frame, not the page). Sampled while the overlay
     // is still hidden, so the pixel is the page.
     let x = rect.x + 12;
     let y = rect.y + 12;
-    let rgb = super::screen::sample_screen_pixel(x, y)?;
-    Some(super::screen::rgb_to_hex(rgb))
+    if let Some(rgb) = super::screen::sample_screen_pixel(x, y) {
+        return super::screen::rgb_to_hex(rgb);
+    }
+    static SAMPLE_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAMPLE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "Vesper: overlay colour sampling unavailable (no X11 display — Wayland without XWayland?); using theme background {} for popup corners",
+            argb_to_hex(fallback_argb)
+        );
+    }
+    argb_to_hex(fallback_argb)
+}
+
+/// `0xAARRGGBB` (as stored in `Shell::frame_bg`) to a CSS `#rrggbb`.
+fn argb_to_hex(argb: u32) -> String {
+    format!("#{:06x}", argb & 0x00ff_ffff)
 }
 
 /// Append the sampled background colour to an overlay page URL, so
@@ -443,6 +481,21 @@ pub(crate) fn position_popup(shell: &Shell) -> Option<cef::Rect> {
         let width = shell.popup_w.clamp(200, 560);
         let height = shell.popup_h.clamp(30, 80);
         shelf_view_rect(win.width, win.height, width, height)
+    } else if shell.popup_kind == "permission" {
+        // Permission prompt: a floating card centred under the topbar,
+        // sized to its text by the chrome (self-measured). Defaults
+        // cover the first open before the card has measured itself.
+        let width = if shell.popup_w > 0 {
+            shell.popup_w.clamp(320, 640)
+        } else {
+            420
+        };
+        let height = if shell.popup_h > 0 {
+            shell.popup_h.clamp(60, 420)
+        } else {
+            120
+        };
+        permission_view_rect(win.width, win.height, top_h, width, height)
     } else {
         // Address-bar suggestions: anchor under the URL form the
         // chrome measured (posted x/width); fall back to the old
@@ -500,7 +553,7 @@ pub(crate) fn set_tabmenu_visible(
         let rect = position_popup(shell);
         // Sample the page colour under the menu's corner while it is
         // still hidden, so the corners blend with the page.
-        shell.popup_bg = rect.as_ref().and_then(sample_overlay_bg);
+        shell.popup_bg = rect.as_ref().map(|r| sample_overlay_bg(r, shell.frame_bg));
         if let Some(overlay) = &shell.popup_overlay {
             overlay.set_visible(1);
         }
@@ -523,6 +576,47 @@ pub(crate) fn set_tabmenu_visible(
     }
 }
 
+/// Deny the permission prompt the open card is showing, but only if
+/// it is still the pending one. The user may already have answered
+/// it — Allow/Block posts the decision, then closes the card — in
+/// which case the slot now holds the NEXT queued prompt or nothing,
+/// and denying that would answer a question nobody was asked.
+/// Also clears a pending extension install the card was showing, so
+/// it is not re-presented on the next poll. Resolving an already
+/// answered prompt is a no-op in `resolve_permission`, so this is
+/// safe to call from every close path (outside click, Escape, the
+/// card's own dismiss button).
+fn deny_shown_permission_prompt(shell: &mut Shell) {
+    let still_pending = crate::ipc::PENDING_PERMISSION
+        .lock()
+        .map(|p| *p == shell.permission_prompt)
+        .unwrap_or(false);
+    if still_pending && shell.permission_prompt.is_some() {
+        // Dismiss remembers the denial, exactly like the card's own
+        // Block/dismiss buttons (which post /api/permission with
+        // allow:false): the site stays blocked until the user revokes
+        // it in Site permissions. A one-time deny would re-prompt on
+        // the site's next request, which is not what the old banner
+        // did — only the presentation changed here.
+        if let Some((origin, label)) = &shell.permission_prompt {
+            crate::ipc::remember_permission(origin, label, false);
+        }
+        super::handlers::resolve_permission(false);
+    }
+    let ext_still_pending = crate::ipc::PENDING_EXTENSION_INSTALL
+        .lock()
+        .map(|p| *p == shell.permission_ext_install)
+        .unwrap_or(false);
+    if ext_still_pending
+        && shell.permission_ext_install.is_some()
+        && let Ok(mut slot) = crate::ipc::PENDING_EXTENSION_INSTALL.lock()
+    {
+        *slot = None;
+    }
+    shell.permission_prompt = None;
+    shell.permission_ext_install = None;
+}
+
 pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
     if open {
         // Re-posting the already-open kind (the chrome re-posts the
@@ -538,7 +632,19 @@ pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
         // background that colour and its rounded corners blend with
         // the page instead of showing Blink's dark canvas.
         if !already_open {
-            shell.popup_bg = rect.as_ref().and_then(sample_overlay_bg);
+            shell.popup_bg = rect.as_ref().map(|r| sample_overlay_bg(r, shell.frame_bg));
+            // Remember which prompt this card is showing, so closing
+            // it can deny exactly that prompt (see the close branch).
+            if kind == "permission" {
+                shell.permission_prompt = crate::ipc::PENDING_PERMISSION
+                    .lock()
+                    .ok()
+                    .and_then(|p| p.clone());
+                shell.permission_ext_install = crate::ipc::PENDING_EXTENSION_INSTALL
+                    .lock()
+                    .ok()
+                    .and_then(|p| p.clone());
+            }
         }
         if let Some(overlay) = &shell.popup_overlay {
             overlay.set_visible(1);
@@ -564,9 +670,22 @@ pub(crate) fn set_popup_visible(shell: &mut Shell, kind: &str, open: bool) {
                 .as_str(),
             )));
         }
-    } else if let Some(overlay) = &shell.popup_overlay {
-        overlay.set_visible(0);
-        refresh_corners(shell, &[]);
+    } else {
+        // Closing a permission card dismisses the prompt it showed:
+        // fail closed (deny), never silently allow, and never leave
+        // it pending — a pending prompt would make the chrome re-open
+        // the card on its next poll, so the card could never be
+        // dismissed by clicking the page. Identity-guarded (see
+        // `deny_shown_permission_prompt`): an already-answered prompt
+        // must not turn into a denial of the next queued one. This
+        // runs before the overlay borrow below (it needs `&mut Shell`).
+        if shell.popup_kind == "permission" {
+            deny_shown_permission_prompt(shell);
+        }
+        if let Some(overlay) = &shell.popup_overlay {
+            overlay.set_visible(0);
+            refresh_corners(shell, &[]);
+        }
     }
 }
 
@@ -611,7 +730,7 @@ pub(crate) fn set_drawer_visible(shell: &mut Shell, open: bool) {
         // already-open drawer must not re-sample — it would read the
         // drawer itself and paint the corners dark.
         if !shell.drawer_visible {
-            shell.drawer_bg = rect.as_ref().and_then(sample_overlay_bg);
+            shell.drawer_bg = rect.as_ref().map(|r| sample_overlay_bg(r, shell.frame_bg));
         }
         shell.drawer_visible = true;
         if let Some(overlay) = &shell.drawer_overlay {
@@ -958,6 +1077,30 @@ mod tests {
         let tiny = menu_view_rect(300, 200, 46, 580);
         assert!(tiny.x >= 0 && tiny.y >= 0);
         assert!(tiny.x + tiny.width <= 300 && tiny.y + tiny.height <= 200);
+    }
+
+    #[test]
+    fn permission_card_floats_centred_under_the_topbar() {
+        // 1400x860, 46px topbar: 420px card centred, view top exactly
+        // on the topbar's bottom edge, page visible on every side.
+        let p = permission_view_rect(1400, 860, 46, 420, 120);
+        assert_eq!((p.x, p.y, p.width, p.height), (478, 46, 444, 144));
+        assert_eq!(p.x, (1400 - p.width) / 2);
+        assert!(p.y + p.height <= 860 - POPUP_EDGE);
+        // A tall card clamps to the space below the topbar instead of
+        // running off the bottom edge.
+        let tall = permission_view_rect(1400, 400, 46, 420, 500);
+        assert_eq!(tall.y + tall.height, 400 - POPUP_EDGE);
+        // No topbar (vertical layout): the card sits 12px below the
+        // window top, still centred and inside the window.
+        let no_top = permission_view_rect(1400, 860, 0, 420, 120);
+        assert_eq!((no_top.x, no_top.y), (478, 10));
+    }
+
+    #[test]
+    fn argb_to_hex_drops_alpha() {
+        assert_eq!(argb_to_hex(0xff0c0f10), "#0c0f10");
+        assert_eq!(argb_to_hex(0xffeef1ef), "#eef1ef");
     }
 
     #[test]

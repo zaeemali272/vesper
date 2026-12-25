@@ -403,14 +403,25 @@ pub(crate) fn execute_command(cmd: &UiCommand) {
             width,
         } => {
             if *open {
-                // A state-driven pill (the download shelf) must never
-                // steal the overlay from a menu the user is using; the
-                // chrome re-posts on its next poll once the menu closes.
+                // A state-driven pill (the download shelf, the
+                // permission card) must never steal the overlay from
+                // a menu the user is using; the chrome re-posts on
+                // its next poll once the menu closes. And an open
+                // permission card is interactive — a download must
+                // not steal the overlay from a prompt the user is
+                // about to answer.
                 let interactive_open = matches!(
                     shell.popup_kind.as_str(),
-                    "menu" | "tabsearch" | "suggest" | "tabmenu"
+                    "menu" | "tabsearch" | "suggest" | "tabmenu" | "permission"
                 );
-                if kind == "shelf" && interactive_open {
+                // A re-post of the kind already open is not stealing —
+                // it only re-positions (and re-sizes) the card, which
+                // is how the permission card corrects its measured
+                // height. Only a *different* kind is suppressed.
+                if matches!(kind.as_str(), "shelf" | "permission")
+                    && interactive_open
+                    && kind.as_str() != shell.popup_kind.as_str()
+                {
                     return;
                 }
                 shell.popup_h = *height;
