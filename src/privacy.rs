@@ -16,6 +16,8 @@ const TRACKING_PARAMS: &[&str] = &[
     "utm_id",
     "fbclid",
     "gclid",
+    "gbraid",
+    "wbraid",
     "dclid",
     "msclkid",
     "mc_cid",
@@ -25,6 +27,14 @@ const TRACKING_PARAMS: &[&str] = &[
     "spm",
     "_hsenc",
     "_hsmi",
+    "_ga",
+    "_gac",
+    "yclid",
+    "twclid",
+    "fb_action_ids",
+    "vero_id",
+    "pk_campaign",
+    "srsltid",
 ];
 
 const DEFAULT_RULES: &[&str] = &[
@@ -197,7 +207,12 @@ impl PrivacyEngine {
     /// True for hosts that must never be HTTPS-upgraded: loopback, private LAN
     /// addresses, `.local` mDNS names and bare intranet hostnames.
     pub fn is_local_host(host: &str) -> bool {
-        let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        // A trailing dot is legal in DNS ("example.com." == "example.com")
+        // but breaks IP parsing, so strip it before classifying.
+        let host = host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         // Parse IP literals first: an IPv6 address has no '.', so the bare
         // intranet-hostname check below would otherwise mark public IPv6 as local.
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -211,7 +226,14 @@ impl PrivacyEngine {
             return ip.is_loopback()
                 || ip.is_unspecified()
                 || match ip {
-                    IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+                    // CGNAT 100.64.0.0/10, same as the JS side treats as
+                    // local (no stable is_shared() yet: check it by hand).
+                    IpAddr::V4(v4) => {
+                        let o = v4.octets();
+                        v4.is_private()
+                            || v4.is_link_local()
+                            || (o[0] == 100 && (64..=127).contains(&o[1]))
+                    }
                     IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
                 };
         }
@@ -247,7 +269,12 @@ pub fn sanitize_with(raw: &str, https_only: bool, strip_tracking_params: bool) -
         if strip_tracking_params && parsed.query().is_some() {
             let kept: Vec<(String, String)> = parsed
                 .query_pairs()
-                .filter(|(k, _)| !TRACKING_PARAMS.contains(&k.as_ref()))
+                .filter(|(k, _)| {
+                    // Query names are case-insensitive for matching:
+                    // ?UTM_Source= is the same tracker as ?utm_source=.
+                    let lower = k.to_ascii_lowercase();
+                    !TRACKING_PARAMS.contains(&lower.as_str())
+                })
                 .map(|(k, v)| (k.into_owned(), v.into_owned()))
                 .collect();
 
@@ -326,6 +353,11 @@ mod tests {
             "10.0.0.5",
             "172.16.0.1",
             "169.254.1.2",
+            // CGNAT 100.64.0.0/10 is local, like the JS side treats it.
+            "100.64.0.5",
+            // A trailing dot is legal DNS and must not change the verdict.
+            "192.168.1.1.",
+            "localhost.",
             "::1",
             "[::1]",
             "fd00::1",
@@ -347,6 +379,19 @@ mod tests {
                 "{host} must not be local"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_with_strips_tracking_params_case_insensitively() {
+        // ?UTM_Source= is the same tracker as ?utm_source=.
+        assert_eq!(
+            sanitize_with("https://example.com/?UTM_Source=x&id=1", true, true),
+            "https://example.com/?id=1"
+        );
+        assert_eq!(
+            sanitize_with("https://example.com/?_GA=abc&Fbclid=def&id=1", true, true),
+            "https://example.com/?id=1"
+        );
     }
 
     #[test]

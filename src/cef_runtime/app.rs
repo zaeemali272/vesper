@@ -48,7 +48,7 @@ impl Default for InitialState {
     fn default() -> Self {
         Self {
             active_tab: None,
-            layout: "vertical".into(),
+            layout: "collapsed".into(),
             auto_hide: "none".into(),
             split: None,
             data_dir: std::env::temp_dir().join("vesper-data"),
@@ -426,6 +426,21 @@ wrap_browser_process_handler! {
                 },
             );
 
+            // Which chrome views failed to create, for the else branch
+            // below: one failed view used to abort the whole window
+            // silently. Borrowed here, before the if-let moves them.
+            let missing_views: Vec<&str> = [
+                ("topbar", topbar_view.is_none()),
+                ("chrome", chrome_view.is_none()),
+                ("drawer", drawer_view.is_none()),
+                ("popup", popup_view.is_none()),
+                ("hover_sidebar", hover_sidebar_view.is_none()),
+                ("hover_topbar", hover_topbar_view.is_none()),
+            ]
+            .iter()
+            .filter(|(_, missing)| *missing)
+            .map(|(name, _)| *name)
+            .collect();
             if let (
                 Some(topbar_view),
                 Some(chrome_view),
@@ -451,6 +466,11 @@ wrap_browser_process_handler! {
                     self.initial.clone(),
                 );
                 let _ = window_create_top_level(Some(&mut delegate));
+            } else {
+                eprintln!(
+                    "[vesper] window creation aborted: missing chrome views: {}",
+                    missing_views.join(", ")
+                );
             }
         }
     }

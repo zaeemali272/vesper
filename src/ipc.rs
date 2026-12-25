@@ -635,10 +635,19 @@ pub fn dispatch_request(
         );
     }
     if let Some(origin) = header("origin") {
-        let origin = origin.trim().to_ascii_lowercase();
-        let ok = origin.starts_with("http://127.0.0.1")
-            || origin.starts_with("http://localhost")
-            || origin.starts_with("http://[::1]");
+        // Parse the Origin and compare the host exactly: a prefix check
+        // would accept http://127.0.0.1.evil.com as loopback.
+        let ok = origin
+            .trim()
+            .parse::<url::Url>()
+            .map(|u| {
+                u.scheme() == "http"
+                    && matches!(
+                        u.host_str(),
+                        Some("127.0.0.1") | Some("localhost") | Some("[::1]")
+                    )
+            })
+            .unwrap_or(false);
         if !ok {
             return (
                 "403 Forbidden",
@@ -806,6 +815,11 @@ pub fn dispatch_request(
             }
             {
                 let mut state = ctx.state.lock().expect("state lock poisoned");
+                // Remember the last non-collapsed layout so Ctrl+B / the
+                // collapse button can restore it (see "toggle-collapsed").
+                if req.mode != "collapsed" {
+                    state.layout_before_collapsed = req.mode.clone();
+                }
                 state.layout = req.mode.clone();
                 persist_session(ctx, &state);
             }
@@ -1042,10 +1056,13 @@ pub fn dispatch_request(
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take());
+            // Only resolve when a prompt was actually taken: a second
+            // decision post must not resolve the *next* queued prompt
+            // with the first prompt's answer.
             if let Some((origin, label)) = pending {
                 remember_permission(&origin, &label, req.allow);
+                send_cmd(ctx, UiCommand::PermissionDecision { allow: req.allow });
             }
-            send_cmd(ctx, UiCommand::PermissionDecision { allow: req.allow });
             json_ok("{}".into())
         }
         ("POST", "/api/extension-install") => {
@@ -1633,11 +1650,23 @@ fn apply_live_event(ctx: &AppContext, event: LiveEvent) {
                         commands.push(split_command(&state));
                     }
                     "toggle-collapsed" => {
-                        state.layout = if state.layout == "collapsed" {
-                            "hybrid".into()
+                        // Collapse records the layout being left; expanding
+                        // restores it — the same rule the chrome's
+                        // toggleCollapsed follows, so Ctrl+B and the
+                        // collapse button agree instead of restoring
+                        // different layouts.
+                        if state.layout == "collapsed" {
+                            let prev = state.layout_before_collapsed.clone();
+                            state.layout =
+                                if LAYOUT_MODES.contains(&prev.as_str()) && prev != "collapsed" {
+                                    prev
+                                } else {
+                                    "vertical".into()
+                                };
                         } else {
-                            "collapsed".into()
-                        };
+                            state.layout_before_collapsed = state.layout.clone();
+                            state.layout = "collapsed".into();
+                        }
                         commands.push(UiCommand::SetLayout(state.layout.clone()));
                     }
                     other => {
@@ -1904,6 +1933,75 @@ mod tests {
             r#"{"mode":"diagonal"}"#,
         );
         assert_eq!(status, "400 Bad Request");
+    }
+
+    #[test]
+    fn origin_host_is_checked_exactly_not_by_prefix() {
+        let ctx = test_ctx();
+        // http://127.0.0.1.evil.com must not pass as loopback.
+        let mut headers = auth_headers(&ctx);
+        headers.push(("origin".into(), "http://127.0.0.1.evil.com".into()));
+        let (status, _, _) = dispatch_request(&ctx, "GET", "/api/state", "", &headers, "");
+        assert_eq!(status, "403 Forbidden");
+
+        // A real loopback origin with a port passes.
+        let mut headers = auth_headers(&ctx);
+        headers.push(("origin".into(), "http://127.0.0.1:7879".into()));
+        let (status, _, _) = dispatch_request(&ctx, "GET", "/api/state", "", &headers, "");
+        assert_eq!(status, "200 OK");
+
+        // IPv6 loopback origin passes.
+        let mut headers = auth_headers(&ctx);
+        headers.push(("origin".into(), "http://[::1]:7879".into()));
+        let (status, _, _) = dispatch_request(&ctx, "GET", "/api/state", "", &headers, "");
+        assert_eq!(status, "200 OK");
+    }
+
+    #[test]
+    fn toggle_collapsed_restores_recorded_layout() {
+        let ctx = test_ctx();
+        let headers = auth_headers(&ctx);
+        // Fresh default is collapsed; expanding restores vertical.
+        assert_eq!(ctx.state.lock().unwrap().layout, "collapsed");
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/shortcut",
+            "",
+            &headers,
+            r#"{"action":"toggle-collapsed"}"#,
+        );
+        assert_eq!(status, "200 OK");
+        assert_eq!(ctx.state.lock().unwrap().layout, "vertical");
+        // Pick hybrid via /api/layout, collapse, expand -> hybrid again.
+        let (status, _, _) = dispatch_request(
+            &ctx,
+            "POST",
+            "/api/layout",
+            "",
+            &headers,
+            r#"{"mode":"hybrid"}"#,
+        );
+        assert_eq!(status, "200 OK");
+        assert_eq!(ctx.state.lock().unwrap().layout_before_collapsed, "hybrid");
+        dispatch_request(
+            &ctx,
+            "POST",
+            "/api/shortcut",
+            "",
+            &headers,
+            r#"{"action":"toggle-collapsed"}"#,
+        );
+        assert_eq!(ctx.state.lock().unwrap().layout, "collapsed");
+        dispatch_request(
+            &ctx,
+            "POST",
+            "/api/shortcut",
+            "",
+            &headers,
+            r#"{"action":"toggle-collapsed"}"#,
+        );
+        assert_eq!(ctx.state.lock().unwrap().layout, "hybrid");
     }
 
     #[test]

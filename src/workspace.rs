@@ -63,6 +63,11 @@ pub struct BrowserState {
     pub active_workspace_id: String,
     pub split_tab_ids: Option<(String, String)>,
     pub layout: String,
+    /// Last non-collapsed layout, so Ctrl+B / the collapse button can
+    /// restore it. Defaults to "vertical" (the layout that was the
+    /// default before collapsed became the default).
+    #[serde(default = "default_layout_before_collapsed")]
+    pub layout_before_collapsed: String,
     #[serde(default = "default_auto_hide")]
     pub auto_hide: String,
     #[serde(default)]
@@ -97,6 +102,10 @@ fn default_true() -> bool {
 
 fn default_auto_hide() -> String {
     "none".into()
+}
+
+fn default_layout_before_collapsed() -> String {
+    "vertical".into()
 }
 
 fn default_theme_mode() -> String {
@@ -150,7 +159,8 @@ impl Default for BrowserState {
             active_workspace_id: personal.id.clone(),
             workspaces: vec![personal],
             split_tab_ids: None,
-            layout: "vertical".into(),
+            layout: "collapsed".into(),
+            layout_before_collapsed: default_layout_before_collapsed(),
             auto_hide: "none".into(),
             bookmarks: vec![],
             pinned: vec![],
@@ -190,7 +200,12 @@ impl BrowserState {
             return;
         }
         if !LAYOUT_MODES.contains(&self.layout.as_str()) {
-            self.layout = "vertical".into();
+            self.layout = "collapsed".into();
+        }
+        if !LAYOUT_MODES.contains(&self.layout_before_collapsed.as_str())
+            || self.layout_before_collapsed == "collapsed"
+        {
+            self.layout_before_collapsed = "vertical".into();
         }
         if !AUTO_HIDE_MODES.contains(&self.auto_hide.as_str()) {
             self.auto_hide = "none".into();
@@ -724,5 +739,35 @@ mod tests {
         assert!(state.adblock_enabled);
         assert!(state.https_only);
         assert!(state.strip_params);
+    }
+
+    #[test]
+    fn default_state_starts_collapsed() {
+        let state = BrowserState::default();
+        assert_eq!(state.layout, "collapsed");
+        // Expanding from a fresh collapsed session restores vertical.
+        assert_eq!(state.layout_before_collapsed, "vertical");
+    }
+
+    #[test]
+    fn normalize_repairs_layout_fields() {
+        let mut state = BrowserState {
+            layout: "diagonal".into(),
+            layout_before_collapsed: "collapsed".into(),
+            ..Default::default()
+        };
+        state.normalize();
+        assert_eq!(state.layout, "collapsed");
+        assert_eq!(state.layout_before_collapsed, "vertical");
+    }
+
+    #[test]
+    fn old_session_without_layout_before_collapsed_loads_vertical() {
+        // Sessions written before the field existed have no
+        // layout_before_collapsed; they must load as "vertical".
+        let json = r##"{"workspaces":[{"id":"ws-personal","name":"Personal","accent":"#8fd0a8","compact_sidebar":false,"tabs":[],"active_tab_id":null}],"active_workspace_id":"ws-personal","split_tab_ids":null,"layout":"collapsed","auto_hide":"none","bookmarks":[],"pinned":[],"history":[],"closed_tabs":[],"theme_mode":"dark","accent":"#8fd0a8","adblock_allowlist":[],"next_tab_seq":2}"##;
+        let state: BrowserState = serde_json::from_str(json).unwrap();
+        assert_eq!(state.layout, "collapsed");
+        assert_eq!(state.layout_before_collapsed, "vertical");
     }
 }

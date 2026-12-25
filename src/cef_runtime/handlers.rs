@@ -650,8 +650,105 @@ pub(crate) enum PendingCallback {
 // SAFETY: only touched on the CEF UI thread via command tasks.
 unsafe impl Send for PendingCallback {}
 
-pub(crate) static PENDING_CALLBACK: std::sync::Mutex<Option<PendingCallback>> =
-    std::sync::Mutex::new(None);
+/// A prompt queue for site permissions: the chrome shows one banner at a
+/// time, but a second prompt arriving while one is pending must wait its
+/// turn instead of silently denying the first (the old single-slot
+/// behaviour). The queue is generic over the payload so the discipline
+/// (offer / advance / cap) is unit-testable without a CEF callback.
+pub(crate) const MAX_QUEUED_PROMPTS: usize = 8;
+
+pub(crate) enum OfferOutcome {
+    /// Shown immediately (the banner slot was free).
+    Installed,
+    /// Waiting behind the current prompt.
+    Queued,
+    /// Queue full: the caller must deny the prompt right away.
+    Denied,
+}
+
+pub(crate) struct PromptQueue<T> {
+    current: Option<(String, String, T)>,
+    queued: std::collections::VecDeque<(String, String, T)>,
+}
+
+impl<T> PromptQueue<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            current: None,
+            queued: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Offer a prompt. Returns the outcome plus the payload back only
+    /// when it was denied (queue full) so the caller can deny it.
+    pub(crate) fn offer(
+        &mut self,
+        origin: String,
+        label: String,
+        payload: T,
+    ) -> (OfferOutcome, Option<T>) {
+        if self.current.is_none() {
+            self.current = Some((origin, label, payload));
+            (OfferOutcome::Installed, None)
+        } else if self.queued.len() < MAX_QUEUED_PROMPTS {
+            self.queued.push_back((origin, label, payload));
+            (OfferOutcome::Queued, None)
+        } else {
+            (OfferOutcome::Denied, Some(payload))
+        }
+    }
+
+    /// Resolve the current prompt and advance the next queued one into
+    /// the banner slot. Returns the resolved prompt's payload, if any.
+    pub(crate) fn resolve_current(&mut self) -> Option<T> {
+        let (_, _, payload) = self.current.take()?;
+        self.current = self.queued.pop_front();
+        Some(payload)
+    }
+
+    pub(crate) fn current(&self) -> Option<(&str, &str)> {
+        self.current
+            .as_ref()
+            .map(|(origin, label, _)| (origin.as_str(), label.as_str()))
+    }
+}
+
+pub(crate) static PERMISSION_QUEUE: std::sync::Mutex<PromptQueue<PendingCallback>> =
+    std::sync::Mutex::new(PromptQueue::new());
+
+fn deny_callback(callback: PendingCallback) {
+    match callback {
+        PendingCallback::Media(cb, _) => cb.cont(0),
+        PendingCallback::Prompt(cb) => cb.cont(PermissionRequestResult::DENY),
+    }
+}
+
+/// Offer a new prompt to the queue: shown at once if the banner slot is
+/// free, queued behind the current prompt otherwise, denied right away
+/// if the queue is full (fail closed, never strand a callback).
+fn install_permission_prompt(origin: String, label: String, callback: PendingCallback) {
+    let Ok(mut queue) = PERMISSION_QUEUE.lock() else {
+        // Lock poisoned: fail closed rather than strand the request.
+        deny_callback(callback);
+        return;
+    };
+    let (outcome, denied) = queue.offer(origin.clone(), label.clone(), callback);
+    match outcome {
+        OfferOutcome::Installed => {
+            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
+                *pending = Some((origin, label));
+            }
+        }
+        OfferOutcome::Queued => {}
+        OfferOutcome::Denied => {
+            // The offer handed the callback back; deny it now instead of
+            // dropping it unanswered (the requester must never hang).
+            if let Some(callback) = denied {
+                deny_callback(callback);
+            }
+        }
+    }
+}
 
 fn permission_label(bits: u32) -> String {
     // cef_media_access_permission_types_t / cef_permission_request_types_t
@@ -703,23 +800,11 @@ wrap_permission_handler! {
                 callback.cont(if allow { requested_permissions } else { 0 });
                 return 1;
             }
-            if let Ok(mut slot) = PENDING_CALLBACK.lock() {
-                // A second prompt must never strand the first callback:
-                // resolve it as denied before replacing it, so the
-                // requester gets an answer instead of hanging forever.
-                if let Some(old) = slot.take() {
-                    match old {
-                        PendingCallback::Media(cb, _) => cb.cont(0),
-                        PendingCallback::Prompt(cb) => {
-                            cb.cont(PermissionRequestResult::DENY)
-                        }
-                    }
-                }
-                *slot = Some(PendingCallback::Media(callback.clone(), requested_permissions));
-            }
-            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
-                *pending = Some((origin, label));
-            }
+            install_permission_prompt(
+                origin,
+                label,
+                PendingCallback::Media(callback.clone(), requested_permissions),
+            );
             1
         }
 
@@ -742,34 +827,26 @@ wrap_permission_handler! {
                 });
                 return 1;
             }
-            if let Ok(mut slot) = PENDING_CALLBACK.lock() {
-                // See on_request_media_access_permission: never strand a
-                // superseded callback — deny it before replacing it.
-                if let Some(old) = slot.take() {
-                    match old {
-                        PendingCallback::Media(cb, _) => cb.cont(0),
-                        PendingCallback::Prompt(cb) => {
-                            cb.cont(PermissionRequestResult::DENY)
-                        }
-                    }
-                }
-                *slot = Some(PendingCallback::Prompt(callback.clone()));
-            }
-            if let Ok(mut pending) = PENDING_PERMISSION.lock() {
-                *pending = Some((origin, label));
-            }
+            install_permission_prompt(origin, label, PendingCallback::Prompt(callback.clone()));
             1
         }
     }
 }
 
-/// Resolve the pending permission prompt from the chrome UI decision.
+/// Resolve the pending permission prompt from the chrome UI decision,
+/// then advance the next queued prompt (if any) into the banner slot.
 pub(crate) fn resolve_permission(allow: bool) {
-    let callback = PENDING_CALLBACK
+    let (resolved, next) = PERMISSION_QUEUE
         .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    match callback {
+        .map(|mut queue| {
+            let resolved = queue.resolve_current();
+            let next = queue
+                .current()
+                .map(|(origin, label)| (origin.to_string(), label.to_string()));
+            (resolved, next)
+        })
+        .unwrap_or((None, None));
+    match resolved {
         Some(PendingCallback::Media(cb, bits)) => {
             cb.cont(if allow { bits } else { 0 });
         }
@@ -781,6 +858,12 @@ pub(crate) fn resolve_permission(allow: bool) {
             });
         }
         None => {}
+    }
+    // Show the next queued prompt in the banner, or clear it when the
+    // queue is empty. (/api/permission already took the resolved
+    // prompt's (origin, label) for the remembered decision.)
+    if let Ok(mut pending) = PENDING_PERMISSION.lock() {
+        *pending = next;
     }
 }
 
@@ -1367,5 +1450,43 @@ wrap_context_menu_handler! {
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_queue_installs_first_queues_rest_and_advances() {
+        let mut queue: PromptQueue<u32> = PromptQueue::new();
+        let (outcome, denied) = queue.offer("https://a.example".into(), "camera".into(), 1);
+        assert!(matches!(outcome, OfferOutcome::Installed));
+        assert!(denied.is_none());
+        let (outcome, denied) = queue.offer("https://b.example".into(), "microphone".into(), 2);
+        assert!(matches!(outcome, OfferOutcome::Queued));
+        assert!(denied.is_none());
+        assert_eq!(queue.current(), Some(("https://a.example", "camera")));
+        assert_eq!(queue.resolve_current(), Some(1));
+        assert_eq!(queue.current(), Some(("https://b.example", "microphone")));
+        assert_eq!(queue.resolve_current(), Some(2));
+        assert_eq!(queue.current(), None);
+        assert_eq!(queue.resolve_current(), None);
+    }
+
+    #[test]
+    fn prompt_queue_denies_when_full() {
+        let mut queue: PromptQueue<u32> = PromptQueue::new();
+        let (outcome, _) = queue.offer("https://a.example".into(), "camera".into(), 0);
+        assert!(matches!(outcome, OfferOutcome::Installed));
+        for i in 1..=MAX_QUEUED_PROMPTS {
+            let (outcome, denied) =
+                queue.offer(format!("https://{i}.example"), "camera".into(), i as u32);
+            assert!(matches!(outcome, OfferOutcome::Queued));
+            assert!(denied.is_none());
+        }
+        let (outcome, denied) = queue.offer("https://overflow.example".into(), "camera".into(), 99);
+        assert!(matches!(outcome, OfferOutcome::Denied));
+        assert_eq!(denied, Some(99));
     }
 }

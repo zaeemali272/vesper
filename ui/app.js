@@ -74,7 +74,7 @@ const statusMsgEl = el("settings-status");
 
 const state = {
   version: null,
-  layout: "vertical",
+  layout: "collapsed",
   layoutBeforeCollapsed: "vertical",
   autoHide: "none",
   workspaces: [],
@@ -307,7 +307,13 @@ async function syncState() {
     state.bookmarks = s.bookmarks || [];
     state.pinned = s.pinned || [];
     state.history = s.history || [];
-    state.layout = LAYOUT_MODES.includes(s.layout) ? s.layout : "vertical";
+    state.layout = LAYOUT_MODES.includes(s.layout) ? s.layout : "collapsed";
+    // The server remembers the last non-collapsed layout (see
+    // "toggle-collapsed"); adopt it so Ctrl+B and the collapse button
+    // restore the same layout instead of drifting apart.
+    if (LAYOUT_MODES.includes(s.layout_before_collapsed) && s.layout_before_collapsed !== "collapsed") {
+      state.layoutBeforeCollapsed = s.layout_before_collapsed;
+    }
     state.autoHide = s.auto_hide || "none";
     document.body.classList.remove("loading");
     state.stateLoaded = true;
@@ -1885,7 +1891,39 @@ if (role === "newtab") {
   };
   tickClock();
   setInterval(tickClock, 10000);
-  const renderAll = () => { renderShortcuts(); renderRecent(); };
+  // The 1500ms new-tab poll used to rebuild shortcuts/recent
+  // unconditionally. Rebuild only when the selected items changed —
+  // the same signature-guard pattern as the tab search popup.
+  // newtabSignature must mirror renderShortcuts/renderRecent's
+  // selection, or a needed re-render gets skipped.
+  let lastNewtabSig = "";
+  const newtabSignature = () => {
+    const seenHosts = new Set();
+    const shortcuts = [];
+    for (const item of [...state.bookmarks, ...state.history]) {
+      const host = hostOf(item.url);
+      if (!host || seenHosts.has(host)) continue;
+      seenHosts.add(host);
+      shortcuts.push(`${item.url}|${item.title || ""}`);
+      if (shortcuts.length >= 8) break;
+    }
+    const seenUrls = new Set();
+    const recent = [];
+    for (const item of state.history) {
+      if (!item.url || item.url.includes("role=newtab") || seenUrls.has(item.url)) continue;
+      seenUrls.add(item.url);
+      recent.push(`${item.url}|${item.title || ""}`);
+      if (recent.length >= 5) break;
+    }
+    return JSON.stringify([shortcuts, recent]);
+  };
+  const renderAll = () => {
+    const sig = newtabSignature();
+    if (sig === lastNewtabSig) return;
+    lastNewtabSig = sig;
+    renderShortcuts();
+    renderRecent();
+  };
   setInterval(renderAll, 1500);
   renderAll();
 }
@@ -1998,6 +2036,11 @@ el("menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggleBr
 el("topbar-menu-btn")?.addEventListener("click", (e) => { e.stopPropagation(); openBrowserMenu(); });
 document.addEventListener("click", (e) => {
   if (browserMenu && !browserMenu.contains(e.target)) closeBrowserMenu();
+  // A click outside the permission banner dismisses it (deny, fail
+  // closed) — the same outside-click rule as the menus.
+  if (permissionBannerVisible() && !el("permission-banner").contains(e.target)) {
+    dismissPermission();
+  }
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeBrowserMenu();
